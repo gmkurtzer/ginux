@@ -443,6 +443,30 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_attach_compacts_source_membership_without_holes() {
+        let mut cg: CgroupFs<4> = CgroupFs::new();
+        cg.create(b"/src", 0).unwrap();
+        cg.create(b"/dst", 0).unwrap();
+        // three members in /src
+        for pid in [7u32, 8, 9] {
+            cg.attach(b"/src", pid, 0).unwrap();
+        }
+        // move the MIDDLE member: compaction must shift the tail down, no holes
+        cg.attach(b"/dst", 8, 0).unwrap();
+        let mut out = [0u8; 64];
+        let len = cg.read(b"/src/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"7\n9\n");
+        let len = cg.read(b"/dst/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"8\n");
+        // moving the last remaining tail member keeps ordering intact
+        cg.attach(b"/dst", 9, 0).unwrap();
+        let len = cg.read(b"/src/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"7\n");
+        let len = cg.read(b"/dst/cgroup.procs", &mut out).unwrap();
+        assert_eq!(&out[..len], b"8\n9\n");
+    }
+
+    #[test]
     fn remove_busy_only_for_active_children_not_inactive_slots() {
         let mut cg: CgroupFs<4> = CgroupFs::new();
         cg.create(b"/a.slice", 0).unwrap();
