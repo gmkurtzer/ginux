@@ -1673,6 +1673,26 @@ mod tests {
     }
 
     #[test]
+    fn has_waitable_child_reports_children_and_rejects_dead_parent() {
+        let mut table: ProcessTable<4> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let child = table.fork(init).unwrap();
+        assert_eq!(
+            table.has_waitable_child(init, WaitTarget::Specific(child.pid)),
+            Ok(true)
+        );
+        assert_eq!(
+            table.has_waitable_child(init, WaitTarget::Specific(999)),
+            Ok(false)
+        );
+        table.exit(init, 0).unwrap();
+        assert_eq!(
+            table.has_waitable_child(init, WaitTarget::Specific(child.pid)),
+            Err(ProcessError::InvalidState)
+        );
+    }
+
+    #[test]
     fn a_zombie_keeps_its_reported_outcome_against_late_signals() {
         let mut table: ProcessTable<4> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
