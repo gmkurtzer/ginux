@@ -2070,6 +2070,26 @@ mod tests {
     }
 
     #[test]
+    fn futex_remove_task_clears_only_that_tasks_waiters() {
+        let mut table: ProcessTable<4> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let t1 = table.fork(init).unwrap();
+        let t2 = table.fork(init).unwrap();
+        let mut futex: FutexTable<4> = FutexTable::new();
+        futex.wait(t1, 0x2000, 4, 4).unwrap();
+        futex.wait(t2, 0x2004, 4, 4).unwrap();
+        // removing t2 must clear t2's waiter and nothing else
+        futex.remove_task(t2);
+        let mut woken = [init; 2];
+        assert_eq!(futex.wake(0x2004, 2, &mut woken), Ok(0));
+        assert_eq!(futex.wake(0x2000, 2, &mut woken), Ok(1));
+        assert_eq!(woken[0], t1);
+        // removing t1 clears the last waiter
+        futex.remove_task(t1);
+        assert_eq!(futex.wake(0x2000, 2, &mut woken), Ok(0));
+    }
+
+    #[test]
     fn eventfd_and_futex_have_bounded_linux_style_results() {
         let mut event = EventFd::new(0, false);
         assert_eq!(event.read(), Err(ProcessError::WouldBlock));
