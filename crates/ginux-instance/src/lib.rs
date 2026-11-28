@@ -2960,6 +2960,22 @@ failure = "stop"
     }
 
     #[test]
+    fn override_contract_default_validation_arms_fail_closed() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"contract.network.default", b"\"deny\"")
+            .unwrap();
+        c.apply_override(b"contract.kernel.default", b"\"deny\"")
+            .unwrap();
+        // each section validates its default strictly
+        assert!(c
+            .apply_override(b"contract.network.default", b"\"maybe\"")
+            .is_err());
+        assert!(c
+            .apply_override(b"contract.kernel.default", b"\"maybe\"")
+            .is_err());
+    }
+
+    #[test]
     fn command_line_overrides_use_typed_validation() {
         let mut config = InstanceConfig::parse(VALID.as_bytes()).unwrap();
         config.apply_override(b"resources.vcpus", b"4").unwrap();
