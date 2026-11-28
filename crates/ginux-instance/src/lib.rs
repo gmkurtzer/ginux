@@ -2784,6 +2784,22 @@ failure = "stop"
     }
 
     #[test]
+    fn override_hooks_and_access_arms_apply_exactly() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"hooks.pre_boot", b"[\"/usr/bin/true\"]")
+            .unwrap();
+        assert_eq!(c.pre_boot_hooks.as_slice().len(), 1);
+        assert_eq!(c.pre_boot_hooks.as_slice()[0].as_bytes(), b"/usr/bin/true");
+        c.apply_override(b"access.uid", b"1000").unwrap();
+        assert_eq!(c.access_uid, 1000);
+        // re-pinning hooks must not touch the pinned access uid
+        c.apply_override(b"hooks.pre_boot", b"[\"/usr/bin/false\"]")
+            .unwrap();
+        assert_eq!(c.pre_boot_hooks.as_slice()[0].as_bytes(), b"/usr/bin/false");
+        assert_eq!(c.access_uid, 1000);
+    }
+
+    #[test]
     fn accepts_mediated_network_without_host_authority() {
         let mediated = VALID
             .replace(
