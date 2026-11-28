@@ -3016,6 +3016,25 @@ failure = "stop"
     }
 
     #[test]
+    fn privilege_setid_denial_follows_path_allowlists_exactly() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"contract.privileges.setuid", b"[\"/bin/su\"]")
+            .unwrap();
+        c.apply_override(b"contract.privileges.setgid", b"[\"/usr/bin/chsh\"]")
+            .unwrap();
+        // allowed paths pass; boundary siblings and everything else denied
+        assert!(!c.privilege_setid_denied(b"/bin/su", true, false));
+        assert!(c.privilege_setid_denied(b"/bin/su-x", true, false));
+        assert!(c.privilege_setid_denied(b"/bin/other", true, false));
+        assert!(!c.privilege_setid_denied(b"/usr/bin/chsh", false, true));
+        assert!(c.privilege_setid_denied(b"/usr/bin/chsh-x", false, true));
+        // setuid checks consult the setuid list, never the setgid list
+        assert!(c.privilege_setid_denied(b"/usr/bin/chsh", true, true));
+        // nothing requested is never denied
+        assert!(!c.privilege_setid_denied(b"/bin/other", false, false));
+    }
+
+    #[test]
     fn filesystem_policy_is_recursive_and_boundary_aware() {
         use std::format;
         let source = VALID.replace(
