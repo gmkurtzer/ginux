@@ -2198,6 +2198,52 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_rights_pin_mmap_prot_flags_guard() {
+        let mk = |args: [u64; 6]| {
+            let cap = Capability::new(
+                CapabilityKind::Root,
+                7,
+                11,
+                13,
+                ObjectId {
+                    device: 17,
+                    inode: 19,
+                },
+                Rights::LOOKUP.union(Rights::READ),
+            );
+            let typed = |kind| Capability { kind, ..cap };
+            CallContext::x86_64(
+                9,
+                args,
+                TaskContext {
+                    host: 23,
+                    virtual_id: 29,
+                    generation: 31,
+                },
+                InstanceContext {
+                    identity: 7,
+                    lifetime: 11,
+                    root_generation: 13,
+                },
+                AuthorityContext {
+                    root: cap,
+                    cwd: typed(CapabilityKind::WorkingDirectory),
+                    descriptor_table: typed(CapabilityKind::DescriptorTable),
+                    cwd_generation: 5,
+                    descriptor_generation: 5,
+                },
+                ContractAuthorization::Mediate,
+            )
+        };
+        // PROT_WRITE(2) with MAP_PRIVATE(1) needs READ|WRITE
+        assert!(descriptor_required_rights(&mk([0, 0, 2, 1, 0, 0])).contains(Rights::WRITE));
+        // write-only prot without MAP_PRIVATE falls back to READ
+        assert!(!descriptor_required_rights(&mk([0, 0, 2, 0, 0, 0])).contains(Rights::WRITE));
+        // MAP_PRIVATE without PROT_WRITE also falls back to READ
+        assert!(!descriptor_required_rights(&mk([0, 0, 0, 1, 0, 0])).contains(Rights::WRITE));
+    }
+
+    #[test]
     fn path_admission_requires_complete_identity_and_capability_kinds() {
         let base = path_admission_context();
         assert!(filesystem_hook_authorized(&base, true));
