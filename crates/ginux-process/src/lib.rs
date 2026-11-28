@@ -2026,19 +2026,27 @@ mod tests {
         let mut table: ProcessTable<8> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
         let leader = table.fork(init).unwrap();
+        let caller = table.clone_thread(leader).unwrap();
+        let sibling = table.clone_thread(leader).unwrap();
         // a second independent task must survive the group exec
         let bystander = table.fork(init).unwrap();
         let before_b = table.view(bystander).unwrap();
-        let (id, epoch) = table.exec_group(leader).unwrap();
+        let (id, epoch) = table.exec_group(caller).unwrap();
         assert_eq!(id.pid, leader.pid);
         assert!(epoch >= 1);
         let after = table.view(id).unwrap();
         assert_eq!(after.state, TaskState::Running);
         assert_eq!(after.exec_epoch, epoch);
+        assert_eq!(after.tgid, leader.pid);
+        // exec from a non-leader assumes the leader identity and retires the
+        // caller's old tid plus every other thread in the same group.
+        assert_eq!(table.view(caller), Err(ProcessError::InvalidTask));
+        assert_eq!(table.view(sibling), Err(ProcessError::InvalidTask));
         // bystander untouched: still present with same identity
         let after_b = table.view(bystander).unwrap();
         assert_eq!(after_b.id.pid, before_b.id.pid);
         assert_eq!(after_b.tgid, before_b.tgid);
+        assert_eq!(table.active(), 3);
     }
 
     #[test]
