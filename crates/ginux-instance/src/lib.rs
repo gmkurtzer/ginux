@@ -2810,6 +2810,26 @@ failure = "stop"
     }
 
     #[test]
+    fn network_source_ipv4_parses_exact_octets_and_rejects_bad_shapes() {
+        let c0 = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        assert!(c0.network_source_ipv4().is_none());
+        let mut c = c0;
+        c.network_source = Text::from_bytes(b"10.0.0.2").unwrap();
+        assert_eq!(c.network_source_ipv4(), Some([10, 0, 0, 2]));
+        c.network_source = Text::from_bytes(b"255.0.0.1").unwrap();
+        assert_eq!(c.network_source_ipv4(), Some([255, 0, 0, 1]));
+        for bad in [
+            &b"256.0.0.1"[..],
+            &b"1.2.3"[..],
+            &b"1.2.3.4.5"[..],
+            &b"a.b.c.d"[..],
+        ] {
+            c.network_source = Text::from_bytes(bad).unwrap();
+            assert_eq!(c.network_source_ipv4(), None);
+        }
+    }
+
+    #[test]
     fn defaults_omitted_network_to_host_shared() {
         let without_network = VALID.replace("[network]\nbackend = \"none\"\n", "");
         let config = InstanceConfig::parse(without_network.as_bytes()).unwrap();
