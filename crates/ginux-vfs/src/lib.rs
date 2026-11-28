@@ -1260,6 +1260,67 @@ mod tests {
     }
 
     #[test]
+    fn base_lookup_serves_content_and_encode_bounds_hold() {
+        let bytes = index_bytes();
+        // read-only open is the only public path into find_base_record:
+        // every base file serves its own bytes from the found slot
+        for (path, body) in [
+            (&b"/base"[..], &b"BASE"[..]),
+            (&b"/usr/bin/tool"[..], &b"TOOL"[..]),
+        ] {
+            let mut vfs: VirtualFs<'_, Reader, 4, 32, 4> =
+                VirtualFs::new(Index::new(&bytes).unwrap(), Reader(*b"BASETOOL"));
+            let fd = vfs.open(path, O_READ).unwrap();
+            let mut out = [0u8; 4];
+            assert_eq!(vfs.read(fd, &mut out), Ok(4));
+            assert_eq!(&out, body);
+        }
+        // encode_record accepts path/link at their exact MAX limits and
+        // round-trips them; one byte beyond the path limit is rejected
+        let mut path = [0u8; MAX_PATH];
+        path[0] = b'/';
+        path[1..].fill(b'p');
+        let mut link = [0u8; MAX_LINK];
+        link.fill(b't');
+        let mut record = [0u8; RECORD_SIZE];
+        encode_record(
+            Entry {
+                path: &path,
+                kind: NodeKind::Symlink,
+                mode: 0o777,
+                uid: 1,
+                gid: 2,
+                size: 3,
+                data_offset: 4,
+                link: &link,
+            },
+            &mut record,
+        )
+        .unwrap();
+        let back = decode_record(&record).unwrap();
+        assert_eq!(back.path, &path[..]);
+        assert_eq!(back.link, &link[..]);
+        let mut over = [0u8; MAX_PATH + 1];
+        over[0] = b'/';
+        assert!(matches!(
+            encode_record(
+                Entry {
+                    path: &over,
+                    kind: NodeKind::Symlink,
+                    mode: 0o777,
+                    uid: 1,
+                    gid: 2,
+                    size: 3,
+                    data_offset: 4,
+                    link: &link[..0],
+                },
+                &mut record,
+            ),
+            Err(VfsError::InvalidPath)
+        ));
+    }
+
+    #[test]
     fn index_header_rejects_bad_magic_version_and_record_size() {
         let good = index_bytes();
         assert!(Index::new(&good).is_ok());
