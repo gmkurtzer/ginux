@@ -2104,6 +2104,34 @@ mod tests {
     }
 
     #[test]
+    fn views_fills_capacity_and_reports_exact_count() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let a = table.fork(init).unwrap();
+        let b = table.fork(init).unwrap();
+        let filler = TaskView {
+            id: init,
+            tgid: 0,
+            parent: 0,
+            process_group: 0,
+            session: 0,
+            state: TaskState::Running,
+            credentials: Credentials::root(),
+            exec_epoch: 0,
+        };
+        let mut out = [filler; 4];
+        assert_eq!(table.views(&mut out), 3);
+        assert_eq!(out[0].id, init);
+        assert_eq!(out[1].id, a);
+        assert_eq!(out[2].id, b);
+        assert_eq!(out[3].tgid, 0); // beyond count: filler untouched
+        let mut small = [filler; 2];
+        assert_eq!(table.views(&mut small), 2);
+        let mut none: [TaskView; 0] = [];
+        assert_eq!(table.views(&mut none), 0);
+    }
+
+    #[test]
     fn virtual_clocks_timers_and_epoll_are_deterministic() {
         let mut clock = VirtualClock::new();
         clock.set_realtime_ns(1_000_000).unwrap();
