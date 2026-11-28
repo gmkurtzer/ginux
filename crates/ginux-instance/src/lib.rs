@@ -2883,6 +2883,27 @@ failure = "stop"
     }
 
     #[test]
+    fn apply_override_sets_init_and_args_typed_list() {
+        let mut config = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        config
+            .apply_override(b"instance.init", b"\"/sbin/runit\"")
+            .unwrap();
+        assert_eq!(config.init.as_bytes(), b"/sbin/runit");
+        config
+            .apply_override(b"instance.args", b"[\"-v\", \"--net\"]")
+            .unwrap();
+        assert_eq!(config.args.as_slice().len(), 2);
+        assert_eq!(config.args.as_slice()[0].as_bytes(), b"-v");
+        assert_eq!(config.args.as_slice()[1].as_bytes(), b"--net");
+        // re-pinning one key leaves the other untouched (no cross-talk)
+        config
+            .apply_override(b"instance.args", b"[\"-q\"]")
+            .unwrap();
+        assert_eq!(config.args.as_slice().len(), 1);
+        assert_eq!(config.init.as_bytes(), b"/sbin/runit");
+    }
+
+    #[test]
     fn command_line_overrides_use_typed_validation() {
         let mut config = InstanceConfig::parse(VALID.as_bytes()).unwrap();
         config.apply_override(b"resources.vcpus", b"4").unwrap();
