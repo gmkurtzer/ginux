@@ -982,8 +982,12 @@ mod tests {
         let mut w = Partition::new(block(), 0, 32, false).unwrap();
         w.write_at(0, b"data").unwrap();
         w.flush().unwrap();
+        assert_eq!(w.backend.flushes, 1);
         w.close().unwrap();
+        assert_eq!(w.backend.flushes, 2);
+        assert!(w.backend.closed);
         assert!(matches!(w.flush(), Err(DeviceError::Closed)));
+        assert_eq!(w.backend.flushes, 2);
     }
 
     #[test]

@@ -2235,11 +2235,11 @@ mod tests {
                 ContractAuthorization::Mediate,
             )
         };
-        // PROT_WRITE(2) with MAP_PRIVATE(1) needs READ|WRITE
+        // PROT_WRITE(2) with MAP_SHARED(1) needs READ|WRITE
         assert!(descriptor_required_rights(&mk([0, 0, 2, 1, 0, 0])).contains(Rights::WRITE));
-        // write-only prot without MAP_PRIVATE falls back to READ
+        // write-only prot without MAP_SHARED falls back to READ
         assert!(!descriptor_required_rights(&mk([0, 0, 2, 0, 0, 0])).contains(Rights::WRITE));
-        // MAP_PRIVATE without PROT_WRITE also falls back to READ
+        // MAP_SHARED without PROT_WRITE also falls back to READ
         assert!(!descriptor_required_rights(&mk([0, 0, 0, 1, 0, 0])).contains(Rights::WRITE));
     }
 
