@@ -967,6 +967,26 @@ mod tests {
     }
 
     #[test]
+    fn partition_size_reports_len_and_flush_reaches_backend() {
+        // size is the partition length, not the backend length nor a constant
+        let p = Partition::new(block(), 16, 16, false).unwrap();
+        assert_eq!(p.size(), 16);
+        let q = Partition::new(block(), 0, 32, true).unwrap();
+        assert_eq!(q.size(), 32);
+        // an empty partition is rejected outright
+        assert!(matches!(
+            Partition::new(block(), 0, 0, false),
+            Err(DeviceError::OutOfRange)
+        ));
+        // flush propagates to the backend and fails once closed
+        let mut w = Partition::new(block(), 0, 32, false).unwrap();
+        w.write_at(0, b"data").unwrap();
+        w.flush().unwrap();
+        w.close().unwrap();
+        assert!(matches!(w.flush(), Err(DeviceError::Closed)));
+    }
+
+    #[test]
     fn block_backend_is_empty_tracks_length_exactly() {
         let empty = MemoryBlock {
             bytes: Vec::new(),
