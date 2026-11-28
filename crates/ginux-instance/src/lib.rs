@@ -2508,6 +2508,26 @@ failure = "stop"
     }
 
     #[test]
+    fn kernel_grants_derive_read_and_write_families() {
+        let recipe = VALID.replace(
+            "[storage]",
+            "[contract.kernel]\ndefault = \"deny\"\nproc_read = [\"/\"]\nproc_write = []\nsys_read = [\"/\"]\nsys_write = []\n[storage]",
+        );
+        let c = InstanceConfig::parse(recipe.as_bytes()).unwrap();
+        let read_has = |t: &[u8]| c.contract_read.as_slice().iter().any(|x| x.as_bytes() == t);
+        let write_has = |t: &[u8]| {
+            c.contract_write
+                .as_slice()
+                .iter()
+                .any(|x| x.as_bytes() == t)
+        };
+        assert!(read_has(b"proc.**"));
+        assert!(read_has(b"sys.**"));
+        assert!(!write_has(b"proc.**"));
+        assert!(!write_has(b"sys.**"));
+    }
+
+    #[test]
     fn dispatch_mode_is_strict_and_defaults_to_selective() {
         let defaulted = InstanceConfig::parse(VALID.as_bytes()).unwrap();
         assert_eq!(defaulted.dispatch_mode, DispatchMode::Selective);
