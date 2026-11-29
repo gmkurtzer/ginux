@@ -1344,6 +1344,19 @@ long native_fixture_main(const word *stack)
                      call3(435, (word)&args, sizeof args, 0));
         return 0;
     }
+    case '6': {
+        /* A low descriptor is an ordinary descriptor: after close(0), a
+         * read-only open lands on 0 and fchmod on it is judged by its file. */
+        call3(3, 0, 0, 0);
+        long denied = call3(2, (word)"/denied/secret", 0, 0);
+        print_result("GINUX_FIXTURE: low-fd-denied-open=", denied == 0);
+        print_result("GINUX_FIXTURE: low-fd-denied-fchmod=", call3(91, 0, 0777, 0) == -1);
+        call3(3, 0, 0, 0);
+        long allowed = call3(2, (word)"/open/file", 0, 0);
+        print_result("GINUX_FIXTURE: low-fd-allowed-open=", allowed == 0);
+        print_result("GINUX_FIXTURE: low-fd-allowed-fchmod=", call3(91, 0, 0600, 0) == 0);
+        return 0;
+    }
     case 'a': {
         struct clone_args { word flags, pidfd, child_tid, parent_tid, exit_signal,
             stack, stack_size, tls, set_tid, set_tid_size, cgroup; };

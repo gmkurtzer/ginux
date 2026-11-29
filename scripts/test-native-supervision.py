@@ -263,6 +263,23 @@ sys_read = ["/"]
             "GINUX_FIXTURE: snapshot-mmap=-1", "GINUX_FIXTURE: snapshot-mprotect=-1",
             "GINUX_FIXTURE: snapshot-munmap=-1", "GINUX_FIXTURE: snapshot-madvise=-1",
             "GINUX_FIXTURE: snapshot-mremap=-1", "GINUX_FIXTURE: snapshot-repeated=160"], code, out)
+        # fchmod on descriptors 0-2 is judged by the file behind them, the
+        # same as on any other descriptor.
+        denied_config = work / "denied.toml"
+        denied_config.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/denied"]\n', 1))
+        for name, mode in (("denied/secret", 0o600), ("open/file", 0o640)):
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text("data")
+            (root / name).chmod(mode)
+            os.chown(root / name, 65534, 65534)
+        code, out = run("6-low-fd-fchmod", denied_config, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("fchmod on a low descriptor honours the write deny list", code == 0 and fixture == [
+            "GINUX_FIXTURE: low-fd-denied-open=1", "GINUX_FIXTURE: low-fd-denied-fchmod=1",
+            "GINUX_FIXTURE: low-fd-allowed-open=1", "GINUX_FIXTURE: low-fd-allowed-fchmod=1"]
+              and (root / "denied/secret").stat().st_mode & 0o777 == 0o600
+              and (root / "open/file").stat().st_mode & 0o777 == 0o600, code, out)
         # PIDFD_GET_INFO must not reach the host: it reports host pids.
         code, out = run("host-info", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]

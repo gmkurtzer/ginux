@@ -3595,6 +3595,7 @@ fn native_descriptor_barrier_syscall(syscall: u64) -> bool {
             | 72
             | 81
             | 85
+            | 91
             | 257..=269
             | 280
             | 292
@@ -8483,7 +8484,12 @@ fn supervise_native(
                     false,
                 ),
                 91 => {
-                    if registers.rdi <= 2 {
+                    // The console has no instance path; any other descriptor,
+                    // standard streams included, is judged by its file.
+                    if native_fd_contains(
+                        &descriptor_tables[task.descriptor_table].console_fds,
+                        registers.rdi as u32 as usize,
+                    ) {
                         false
                     } else {
                         let mut target = [0u8; NATIVE_PATH_MAX];
@@ -10550,7 +10556,10 @@ fn supervise_native(
             Action::Mediate
                 if mode == 3
                     && syscall == 91
-                    && (registers.rdi <= 2 || {
+                    && (native_fd_contains(
+                        &descriptor_tables[task.descriptor_table].console_fds,
+                        registers.rdi as u32 as usize,
+                    ) || {
                         let mut target = [0u8; 64];
                         native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
                             .is_some_and(|length| &target[..length] == b"/dev/console")
