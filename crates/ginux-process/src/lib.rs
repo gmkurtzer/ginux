@@ -1654,6 +1654,17 @@ mod tests {
     }
 
     #[test]
+    fn set_gid_allows_root_or_same_gid_and_denies_otherwise() {
+        // root may adopt any gid
+        let mut root = Credentials::root();
+        assert!(root.set_gid(500).is_ok());
+        // an unprivileged caller may only reassert its current gid
+        let mut user = Credentials::unprivileged(1000, 0);
+        assert!(user.set_gid(0).is_ok());
+        assert!(matches!(user.set_gid(7777), Err(ProcessError::PermissionDenied)));
+    }
+
+    #[test]
     fn wait_by_group_reaps_only_children_in_that_group() {
         let mut table: ProcessTable<8> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
