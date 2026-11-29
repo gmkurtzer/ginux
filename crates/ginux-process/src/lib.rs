@@ -2441,4 +2441,14 @@ mod tests {
         assert!(pipes.lookup(1, 5).unwrap().cloexec);
         assert!(!pipes.lookup(1, 6).unwrap().cloexec);
     }
+
+    #[test]
+    fn rename_task_moves_only_the_matching_member() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        pipes.duplicate(7, 0, 5, false).unwrap();
+        assert!(pipes.lookup(7, 5).is_some());
+        pipes.rename_task(7, 9);
+        assert!(pipes.lookup(7, 5).is_none());
+        assert!(pipes.lookup(9, 5).is_some());
+    }
 }
