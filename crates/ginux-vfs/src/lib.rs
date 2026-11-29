@@ -1450,4 +1450,15 @@ mod tests {
         assert!(index.len() > 1);
         assert!(!index.is_empty());
     }
+
+    #[test]
+    fn resolve_components_advances_past_each_separator() {
+        let r = resolve_components(b"/alpha/beta", false, false, |name, buf| {
+            buf[..name.len()].copy_from_slice(name);
+            Ok((NodeKind::Directory, name.len()))
+        });
+        assert!(r.is_ok());
+        let p = r.unwrap();
+        assert_eq!(p.as_bytes(), b"/alpha/beta");
+    }
 }
