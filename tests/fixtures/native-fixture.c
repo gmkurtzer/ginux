@@ -665,6 +665,71 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: getrandom=", call3(318, (word)random, sizeof random, 0));
         return 0;
     }
+    case '4': {
+        /* A write open of /proc/self/fd/N writes the file N names, and a
+         * link of it names that file again. The test denies /locked and
+         * makes /locked/file world-writable, so only the write-deny list
+         * can refuse these. fds[1] is an O_PATH descriptor of a symlink to
+         * /locked/file, whose reopen or followed link reaches that file.
+         * fds[2] is a file the workload creates in /tmp; linking it through
+         * /proc/self/fd with a directory as olddirfd must still work. */
+        static const char original[] = "original";
+        char paths[3][32], content[16];
+        long fds[3], result, directory;
+        word matches = 1;
+        fds[0] = call3(2, (word)"/locked/file", 0, 0);
+        print_result("GINUX_FIXTURE: locked-read-open=", fds[0] >= 0);
+        if (fds[0] < 0) return 90;
+        print_result("GINUX_FIXTURE: locked-symlink=",
+                     call3(88, (word)"/locked/file", (word)"/tmp/locked-link", 0));
+        fds[1] = call3(2, (word)"/tmp/locked-link", 010000000 | 0400000 /* O_PATH|O_NOFOLLOW */, 0);
+        print_result("GINUX_FIXTURE: locked-link-path-open=", fds[1] >= 0);
+        if (fds[1] < 0) return 91;
+        fds[2] = call3(2, (word)"/tmp/allowed-file", 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+        print_result("GINUX_FIXTURE: allowed-create=", fds[2] >= 0);
+        if (fds[2] < 0) return 93;
+        print_result("GINUX_FIXTURE: allowed-write=", call3(1, fds[2], (word)"allowed", 7));
+        directory = call3(2, (word)"/tmp", 0200000 /* O_DIRECTORY */, 0);
+        print_result("GINUX_FIXTURE: allowed-directory=", directory >= 0);
+        if (directory < 0) return 94;
+        for (word i = 0; i < 3; ++i) {
+            const char *prefix = "/proc/self/fd/";
+            char digits[8];
+            word length = 0, count = 0, value = fds[i];
+            while (*prefix) paths[i][length++] = *prefix++;
+            do digits[count++] = '0' + value % 10; while (value /= 10);
+            while (count) paths[i][length++] = digits[--count];
+            paths[i][length] = 0;
+        }
+        result = call3(2, (word)paths[0], 01001 /* O_WRONLY|O_TRUNC */, 0);
+        print_result("GINUX_FIXTURE: locked-write-open=", result < 0 ? result : 1);
+        result = call4(257, -100, (word)paths[0], 01001, 0);
+        print_result("GINUX_FIXTURE: locked-write-openat=", result < 0 ? result : 1);
+        result = call4(257, -100, (word)paths[1], 01001, 0);
+        print_result("GINUX_FIXTURE: locked-link-write-openat=", result < 0 ? result : 1);
+        result = call4(257, -100, (word)paths[1], 01 | 0400000 /* O_WRONLY|O_NOFOLLOW */, 0);
+        print_result("GINUX_FIXTURE: locked-link-nofollow-openat=", result < 0 ? result : 1);
+        print_result("GINUX_FIXTURE: locked-hardlink=",
+                     call5(265, -100, (word)paths[0], -100, (word)"/tmp/locked-alias", 0));
+        print_result("GINUX_FIXTURE: locked-hardlink-follow=",
+                     call5(265, fds[0], (word)paths[1], -100, (word)"/tmp/locked-alias-follow",
+                           0x400 /* AT_SYMLINK_FOLLOW */));
+        result = call3(2, (word)"/tmp/locked-alias", 01001, 0);
+        print_result("GINUX_FIXTURE: locked-alias-write-open=", result < 0 ? result : 1);
+        print_result("GINUX_FIXTURE: allowed-hardlink=",
+                     call5(265, directory, (word)paths[2], -100, (word)"/tmp/allowed-alias", 0));
+        result = call4(257, -100, (word)paths[0], 0, 0);
+        print_result("GINUX_FIXTURE: locked-read-reopen=", result < 0 ? result : 1);
+        if (result < 0) return 92;
+        print_result("GINUX_FIXTURE: locked-read=", call3(0, result, (word)content, sizeof content));
+        result = call3(2, (word)paths[0], 0, 0);
+        print_result("GINUX_FIXTURE: locked-read-reopen-open=", result < 0 ? result : 1);
+        if (result < 0) return 95;
+        if (call3(0, result, (word)content, sizeof content) != 8) matches = 0;
+        for (word i = 0; i < 8; ++i) matches &= content[i] == original[i];
+        print_result("GINUX_FIXTURE: locked-read-content=", matches);
+        return 0;
+    }
     case 'N': {
         struct address { unsigned short family, port; unsigned address; char zero[8]; };
         struct iovec { void *base; word length; };

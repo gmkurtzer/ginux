@@ -98,6 +98,7 @@ const SYS_GETDENTS64_HOST: usize = 217;
 const O_CREATE_HOST: usize = 0x40;
 const O_TRUNC_HOST: usize = 0x200;
 const O_DIRECTORY_HOST: usize = 0x1_0000;
+const O_NOFOLLOW_HOST: usize = 0x2_0000;
 const MS_RDONLY: u64 = 1;
 const MS_NOSUID: u64 = 2;
 const MS_NODEV: u64 = 4;
@@ -8403,6 +8404,26 @@ fn supervise_native(
             }
             continue;
         }
+        // Open, openat and linkat of `/proc/self/fd/N` are served by
+        // rewriting the path to the instance path of the file descriptor N
+        // names, installed in the call's read-only replay mapping. That one
+        // reading of the target is judged by the write-deny list and is the
+        // path the call then uses; the descriptor barrier held for these
+        // calls keeps N from changing between the check and the call. The
+        // rewritten path is absolute, so the kernel ignores linkat's olddirfd.
+        let proc_fd_path_address = match syscall {
+            2 => registers.rdi as usize,
+            257 | ginux_core::SYS_LINKAT => registers.rsi as usize,
+            _ => 0,
+        };
+        let mut proc_fd_host_path = [0u8; 4096];
+        let proc_fd_host_path_len = if mode == 3
+            && tracee_decimal_fd_path(host_pid, proc_fd_path_address)
+        {
+            translate_proc_self_fd_target(host_pid, proc_fd_path_address, &mut proc_fd_host_path)
+        } else {
+            None
+        };
         let path_policy_denied = mode == 3
             && !bootstrap_phase
             && match syscall {
@@ -8542,6 +8563,38 @@ fn supervise_native(
                 ),
                 _ => false,
             };
+        // The literal path is judged above as before; a `/proc/self/fd/N`
+        // call is also judged by the target it is rewritten to, resolved as
+        // the kernel will resolve it. Either one denies.
+        let path_policy_denied = path_policy_denied
+            || (mode == 3
+                && !bootstrap_phase
+                && proc_fd_host_path_len.is_some_and(|length| {
+                    let target = &proc_fd_host_path[..length];
+                    match syscall {
+                        2 | 257 => {
+                            let flags = if syscall == 2 {
+                                registers.rsi
+                            } else {
+                                registers.rdx
+                            };
+                            (flags & 3 != 0 || flags & (O_CREATE_HOST | O_TRUNC_HOST) as u64 != 0)
+                                && native_proc_fd_write_denied(
+                                    instance.config(),
+                                    root_descriptor,
+                                    target,
+                                    flags & O_NOFOLLOW_HOST as u64 == 0,
+                                )
+                        }
+                        ginux_core::SYS_LINKAT => native_proc_fd_write_denied(
+                            instance.config(),
+                            root_descriptor,
+                            target,
+                            registers.r8 & 0x400 != 0,
+                        ),
+                        _ => false,
+                    }
+                }));
         let setid_policy_denied = mode == 3
             && match syscall {
                 90 => native_setid_path_denied(
@@ -8990,29 +9043,6 @@ fn supervise_native(
         } else {
             false
         };
-        let mut proc_fd_host_path = [0u8; 512];
-        let proc_fd_host_path_len = if mode == 3
-            && matches!(syscall, 2 | 257)
-            && tracee_decimal_fd_path(
-                host_pid,
-                if syscall == 2 {
-                    registers.rdi as usize
-                } else {
-                    registers.rsi as usize
-                },
-            ) {
-            translate_proc_self_fd_target(
-                host_pid,
-                if syscall == 2 {
-                    registers.rdi as usize
-                } else {
-                    registers.rsi as usize
-                },
-                &mut proc_fd_host_path,
-            )
-        } else {
-            None
-        };
         write_all(b" action=");
         match decision.action {
             Action::Mediate if syscall == 99 => {
@@ -9077,18 +9107,19 @@ fn supervise_native(
                     native_fail(instance, pid, b"native socket alias limit denial failed");
                 }
             }
-            Action::Mediate if proc_fd_host_path_len.is_some() => {
+            Action::Mediate if matches!(syscall, 2 | 257) && proc_fd_host_path_len.is_some() => {
                 let length = proc_fd_host_path_len.unwrap_or(0);
-                let path_address = (registers.rsp as usize).saturating_sub(640);
-                let translated =
-                    write_tracee_bytes(host_pid, path_address, &proc_fd_host_path[..=length]);
-                if !translated {
+                if task
+                    .path_call
+                    .install_translated_c_string(
+                        host_pid,
+                        if syscall == 2 { 0 } else { 1 },
+                        &proc_fd_host_path[..=length],
+                        &mut registers,
+                    )
+                    .is_err()
+                {
                     native_fail(instance, pid, b"native proc fd open translation failed");
-                }
-                if syscall == 2 {
-                    registers.rdi = path_address as u64;
-                } else {
-                    registers.rsi = path_address as u64;
                 }
                 write_all(b"mediate surface=virtual-proc-fd result=pending\n");
                 task.awaiting_exit = true;
@@ -11522,20 +11553,21 @@ fn supervise_native(
                     && syscall == ginux_core::SYS_LINKAT
                     && tracee_decimal_fd_path(host_pid, registers.rsi as usize)
                 {
-                    let mut target = [0u8; 512];
-                    let Some(target_len) = translate_proc_self_fd_target(
-                        host_pid,
-                        registers.rsi as usize,
-                        &mut target,
-                    ) else {
+                    let Some(target_len) = proc_fd_host_path_len else {
                         native_fail(instance, pid, b"native linkat fd target resolution failed");
                     };
-                    let path_address = (registers.rsp as usize).saturating_sub(512);
-                    if !write_tracee_bytes(host_pid, path_address, &target[..=target_len]) {
+                    if task
+                        .path_call
+                        .install_translated_c_string(
+                            host_pid,
+                            1,
+                            &proc_fd_host_path[..=target_len],
+                            &mut registers,
+                        )
+                        .is_err()
+                    {
                         native_fail(instance, pid, b"native linkat fd target translation failed");
                     }
-                    registers.rdi = (-100i32) as u32 as u64;
-                    registers.rsi = path_address as u64;
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
                         native_fail(instance, pid, b"native linkat register translation failed");
                     }
@@ -13366,6 +13398,37 @@ fn translate_proc_self_fd_target(
             input_len += 1;
         }
     }
+}
+
+/// Judges the instance path that a `/proc/self/fd/N` call is rewritten to
+/// (translate_proc_self_fd_target) under the write-deny list. The path is
+/// resolved in the instance root as the kernel will resolve the rewritten
+/// path, following the final symlink only when `follow_final` is set.
+#[inline(never)]
+fn native_proc_fd_write_denied(
+    config: &InstanceConfig,
+    root_descriptor: usize,
+    target: &[u8],
+    follow_final: bool,
+) -> bool {
+    if config.filesystem_write_deny.as_slice().is_empty() {
+        return false;
+    }
+    let mut resolved = [0u8; 4096];
+    let Some(resolved_len) =
+        native_resolve_instance_path(root_descriptor, target, &mut resolved, follow_final)
+    else {
+        return true;
+    };
+    let denied = config.filesystem_write_denied(&resolved[..resolved_len]);
+    if denied {
+        write_all(b"GINUX_POLICY_PATH: requested=");
+        write_all(target);
+        write_all(b" resolved=");
+        write_all(&resolved[..resolved_len]);
+        write_all(b"\n");
+    }
+    denied
 }
 
 fn read_tracee_c_string(pid: usize, address: usize, output: &mut [u8]) -> Option<usize> {
