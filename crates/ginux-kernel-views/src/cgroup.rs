@@ -400,6 +400,32 @@ mod tests {
     }
 
     #[test]
+    fn controller_files_enumerate_exactly_and_paths_cap_at_max() {
+        let mut cgroups: CgroupFs<4> = CgroupFs::new();
+        cgroups.create(b"/system.slice", 0).unwrap();
+        let mut output = [0u8; 128];
+        let len = cgroups
+            .read(b"/system.slice/cgroup.controllers", &mut output)
+            .unwrap();
+        assert_eq!(&output[..len], b"cpu memory pids\n");
+        cgroups
+            .write(b"/system.slice/cgroup.subtree_control", b"+cpu +pids\n", 0)
+            .unwrap();
+        let len = cgroups
+            .read(b"/system.slice/cgroup.subtree_control", &mut output)
+            .unwrap();
+        assert_eq!(&output[..len], b"cpu pids \n");
+        // a path of exactly MAX_PATH bytes is admitted, one more is rejected
+        let mut long = [0u8; MAX_PATH + 1];
+        long[0] = b'/';
+        for slot in long[1..].iter_mut() {
+            *slot = b'a';
+        }
+        assert_eq!(cgroups.create(&long[..MAX_PATH], 0), Ok(()));
+        assert_eq!(cgroups.create(&long[..], 0), Err(ViewError::InvalidPath));
+    }
+
+    #[test]
     fn group_path_validation_rejects_each_unsafe_shape() {
         let mut cgroups: CgroupFs<8> = CgroupFs::new();
         // trailing slash, double slash, dot-dot segment, bad charset, empty, too long
