@@ -1506,8 +1506,10 @@ long native_fixture_main(const word *stack)
         /* scripts/test-native-supervision.py runs this with [access] uid =
          * 1000 and gid = 1000 while the workload runs as another host uid. A
          * file the workload made reads as owned by geteuid and getegid
-         * through every stat-family call; /scenario (root's) and
-         * /other-owned (4242:4243) keep their owners. */
+         * through every stat-family call; any other owner (/scenario is
+         * root's, /other-owned is 4242:4243) reads as 65534, uid and gid
+         * separately: /mixed-uid has the workload's host uid and another
+         * gid, /mixed-gid the reverse. */
         unsigned int euid = (unsigned int)call3(107, 0, 0, 0);
         print_owner("process", "geteuid", 0, euid, (unsigned int)call3(108, 0, 0, 0));
         call3(3, call4(2, (word)"/tmp/owner-probe", 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */,
@@ -1515,6 +1517,8 @@ long native_fixture_main(const word *stack)
         report_owners("own", "/tmp/owner-probe");
         report_owners("root", "/scenario");
         report_owners("other", "/other-owned");
+        report_owners("mixed-uid", "/mixed-uid");
+        report_owners("mixed-gid", "/mixed-gid");
         /* A statx with a NULL buffer fails with EFAULT and must not make the
          * next fstat be read as a struct statx. */
         unsigned int st[36];

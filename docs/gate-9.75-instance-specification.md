@@ -24,7 +24,7 @@ before startup.
 | `contract` and its subsections | Self-contained operation, syscall, filesystem, network, device, privilege, process, and synthetic-kernel policy |
 | `storage`, `volumes`, `devices` | Instance storage, reviewed host mappings, and assigned device frontends |
 | `network` | Instance network backend; access policy belongs to `contract.network` |
-| `access` | Initial virtual UID and GID; in native mode 3 a file owned by the workload's host UID or GID reads as owned by the virtual one through stat, fstat, newfstatat and statx, other owners unchanged |
+| `access` | Initial virtual UID and GID. In native mode stat, fstat, newfstatat and statx report an owner by UID and GID separately: the workload's host ID reads as its virtual ID, any other owner as 65534 (Linux's overflowuid and overflowgid), never as a host ID; a virtual ID of 65534 is indistinguishable from it. Emulated chown records no owner |
 | `hooks` | Ordered instance-context pre-boot commands, timeout, and failure policy |
 | `lifecycle`, `audit`, `failure` | Stop bound, audit mode, and runtime failure behavior |
 

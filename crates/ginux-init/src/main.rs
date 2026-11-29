@@ -7628,16 +7628,15 @@ fn supervise_native(
                     let view = processes.view(task.virtual_id).unwrap_or_else(|_| {
                         native_fail(instance, pid, b"native stat identity failed")
                     });
-                    // A buffer that faults now (a sibling thread unmapped
-                    // it after the kernel filled it) keeps the kernel's
-                    // answer: the workload raced itself, not Ginux.
-                    let _ = native_rewrite_owner(
+                    if !native_rewrite_owner(
                         host_pid,
                         task.pending_stat,
                         task.pending_statx,
                         tracee_host_owner,
                         (view.credentials.uid, view.credentials.gid),
-                    );
+                    ) {
+                        native_fail(instance, pid, b"native stat identity translation failed");
+                    }
                 }
                 task.pending_stat = 0;
                 task.pending_statx = false;
@@ -14214,15 +14213,26 @@ fn read_tracee_bytes(pid: usize, address: usize, output: &mut [u8]) -> bool {
     true
 }
 
-/// Translate the owner in a successful stat-family result: the tracee's own
-/// host uid (gid) reads as its virtual uid (gid), as getuid and getgid
-/// report them, so a program that compares a file's owner with geteuid (git's
-/// safe.directory check) finds its own files its own. Any other owner, such
-/// as root's image files, is reported as the kernel has it.
+/// The identity a stat-family result reports for an owner that is neither the
+/// tracee's host identity nor given a virtual identity: Linux's default
+/// overflowuid and overflowgid, the id the kernel shows for an unmapped id.
+/// Ginux has no per-file virtual owner record (the emulated chown, fchown,
+/// lchown and fchownat change nothing) and no id map, so every other host
+/// owner, root's image files included, reads as this id. A workload whose
+/// virtual uid or gid is this value cannot tell its own files from them.
+const NATIVE_OVERFLOW_ID: u32 = 65534;
+
+/// Translate the owner in a successful stat-family result, for uid and gid
+/// independently: the tracee's host uid (gid) reads as its virtual uid (gid),
+/// as getuid and getgid report them, so a program that compares a file's
+/// owner with geteuid (git's safe.directory check) finds its own files its
+/// own; any other owner reads as NATIVE_OVERFLOW_ID, never as a host id.
 ///
 /// x86-64 struct stat stores st_uid and st_gid (32 bits each) at byte offsets
 /// 28 and 32. struct statx stores stx_uid and stx_gid at 20 and 24, valid
-/// only where its stx_mask (offset 0) has STATX_UID and STATX_GID.
+/// only where its stx_mask (offset 0) has STATX_UID and STATX_GID; a field
+/// outside the mask is not an owner and stays as the kernel left it.
+/// Returns false when the buffer cannot be read or written.
 fn native_rewrite_owner(
     tracee_pid: usize,
     address: usize,
@@ -14246,15 +14256,15 @@ fn native_rewrite_owner(
     }
     let uid = u32::from_ne_bytes([identity[0], identity[1], identity[2], identity[3]]);
     let gid = u32::from_ne_bytes([identity[4], identity[5], identity[6], identity[7]]);
-    let mapped_uid = if mask & STATX_UID != 0 && uid == host.0 {
-        virtual_owner.0
-    } else {
-        uid
+    let mapped_uid = match (mask & STATX_UID != 0, uid == host.0) {
+        (false, _) => uid,
+        (true, true) => virtual_owner.0,
+        (true, false) => NATIVE_OVERFLOW_ID,
     };
-    let mapped_gid = if mask & STATX_GID != 0 && gid == host.1 {
-        virtual_owner.1
-    } else {
-        gid
+    let mapped_gid = match (mask & STATX_GID != 0, gid == host.1) {
+        (false, _) => gid,
+        (true, true) => virtual_owner.1,
+        (true, false) => NATIVE_OVERFLOW_ID,
     };
     if (mapped_uid, mapped_gid) == (uid, gid) {
         return true;
