@@ -300,6 +300,46 @@ backend = "shared"'''))
             "GINUX_FIXTURE: sendmmsg-many=-22", "GINUX_FIXTURE: connect=0",
             "GINUX_FIXTURE: connected-sendto=1", "GINUX_FIXTURE: connected-sendmsg=1"],
             code, out)
+        # A write open of /proc/self/fd/N writes the file N names, and a link
+        # of it names that file again, so the write-deny list covers both,
+        # also through an O_PATH descriptor of a symlink; reading and
+        # read-only reopens still work.
+        locked = root / "locked"
+        locked.mkdir()
+        (locked / "file").write_bytes(b"original")
+        (locked / "file").chmod(0o666)
+        reopen_config = work / "proc-fd-reopen.toml"
+        reopen_config.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/locked"]\n', 1))
+        if 'deny = ["/locked"]' not in reopen_config.read_text():
+            raise RuntimeError("write-deny list was not added to the configuration")
+        code, out = run("4-proc-fd-reopen", reopen_config, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        content = (locked / "file").read_bytes()
+        created = [name for name in ("locked-alias", "locked-alias-follow")
+                   if (root / "tmp" / name).exists()]
+        allowed, allowed_alias = root / "tmp/allowed-file", root / "tmp/allowed-alias"
+        allowed_linked = (allowed.exists() and allowed_alias.exists()
+                          and os.path.samefile(allowed, allowed_alias)
+                          and allowed_alias.read_bytes() == b"allowed")
+        shutil.rmtree(locked)
+        for name in ("locked-link", "locked-alias", "locked-alias-follow", "allowed-file",
+                     "allowed-alias"):
+            (root / "tmp" / name).unlink(missing_ok=True)
+        check("proc fd write reopen and link honour the write-deny list", code == 0 and fixture == [
+            "GINUX_FIXTURE: locked-read-open=1", "GINUX_FIXTURE: locked-symlink=0",
+            "GINUX_FIXTURE: locked-link-path-open=1", "GINUX_FIXTURE: allowed-create=1",
+            "GINUX_FIXTURE: allowed-write=7", "GINUX_FIXTURE: allowed-directory=1",
+            "GINUX_FIXTURE: locked-write-open=-1", "GINUX_FIXTURE: locked-write-openat=-1",
+            "GINUX_FIXTURE: locked-link-write-openat=-1",
+            "GINUX_FIXTURE: locked-link-nofollow-openat=-40",
+            "GINUX_FIXTURE: locked-hardlink=-1", "GINUX_FIXTURE: locked-hardlink-follow=-1",
+            "GINUX_FIXTURE: locked-alias-write-open=-2", "GINUX_FIXTURE: allowed-hardlink=0",
+            "GINUX_FIXTURE: locked-read-reopen=1", "GINUX_FIXTURE: locked-read=8",
+            "GINUX_FIXTURE: locked-read-reopen-open=1", "GINUX_FIXTURE: locked-read-content=1"]
+              and content == b"original" and not created and allowed_linked, code,
+              f"{out}locked file: {content!r} created links: {created} "
+              f"allowed alias linked: {allowed_linked}")
         alias_config = work / "network-alias.toml"
         alias_config.write_text(network_config.read_text().replace(
             'backend = "shared"', '''backend = "shared"
