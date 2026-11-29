@@ -410,6 +410,77 @@ __asm__(".global native_gap_dup2\n"
         "pop %r12\n"
         "ret\n");
 
+/* Append TEXT, or the decimal VALUE, to LINE at *LENGTH. */
+static void append_text(char *line, word *length, const char *text)
+{
+    while (*text) line[(*length)++] = *text++;
+}
+
+static void append_decimal(char *line, word *length, long value)
+{
+    char digits[24];
+    word at = sizeof digits;
+    word magnitude = value < 0 ? -(word)value : (word)value;
+    do digits[--at] = '0' + magnitude % 10; while (magnitude /= 10);
+    if (value < 0) digits[--at] = '-';
+    while (at < sizeof digits) line[(*length)++] = digits[at++];
+}
+
+/* GINUX_FIXTURE: FILE-METHOD=UID:GID, or the error the call returned. */
+static void print_owner(const char *file, const char *method, long result,
+                        unsigned int uid, unsigned int gid)
+{
+    char line[96];
+    word length = 0;
+    append_text(line, &length, "GINUX_FIXTURE: ");
+    append_text(line, &length, file);
+    append_text(line, &length, "-");
+    append_text(line, &length, method);
+    append_text(line, &length, "=");
+    if (result != 0) {
+        append_decimal(line, &length, result);
+    } else {
+        append_decimal(line, &length, uid);
+        append_text(line, &length, ":");
+        append_decimal(line, &length, gid);
+    }
+    line[length++] = '\n';
+    call3(1, 1, (word)line, length);
+}
+
+/* The owner of PATH through every stat-family call: fstat of an open
+ * descriptor and newfstatat of it with AT_EMPTY_PATH, stat, lstat as glibc
+ * issues it (newfstatat with AT_SYMLINK_NOFOLLOW; lstat(2) itself is not in
+ * catalog 2), newfstatat and statx. x86-64 struct stat has st_uid and st_gid
+ * at 32-bit words 7 and 8; struct statx has stx_mask at word 0 and stx_uid
+ * and stx_gid at words 5 and 6, valid with STATX_UID and STATX_GID (0x18) in
+ * the mask. */
+static void report_owners(const char *file, const char *path)
+{
+    unsigned int st[36], sx[64];
+    long fd = call3(2, (word)path, 0 /* O_RDONLY */, 0), result;
+    st[7] = st[8] = 0;
+    result = call3(5, fd, (word)st, 0);
+    print_owner(file, "fstat", result, st[7], st[8]);
+    st[7] = st[8] = 0;
+    result = call4(262, fd, (word)"", (word)st, 0x1000 /* AT_EMPTY_PATH */);
+    print_owner(file, "fstatat-empty", result, st[7], st[8]);
+    call3(3, fd, 0, 0);
+    st[7] = st[8] = 0;
+    result = call3(4, (word)path, (word)st, 0);
+    print_owner(file, "stat", result, st[7], st[8]);
+    st[7] = st[8] = 0;
+    result = call4(262, (word)-100, (word)path, (word)st, 0x100 /* AT_SYMLINK_NOFOLLOW */);
+    print_owner(file, "lstat", result, st[7], st[8]);
+    st[7] = st[8] = 0;
+    result = call4(262, (word)-100, (word)path, (word)st, 0);
+    print_owner(file, "fstatat", result, st[7], st[8]);
+    sx[0] = sx[5] = sx[6] = 0;
+    result = call5(332, (word)-100, (word)path, 0, 0x7ff /* STATX_BASIC_STATS */, (word)sx);
+    if (result == 0 && (sx[0] & 0x18) != 0x18) result = -1000;
+    print_owner(file, "statx", result, sx[5], sx[6]);
+}
+
 long native_fixture_main(const word *stack)
 {
     char scenario[16] = {0};
@@ -1429,6 +1500,31 @@ long native_fixture_main(const word *stack)
         args.stack_size = 16384;
         print_result("GINUX_FIXTURE: clone3-untraced=",
                      call3(435, (word)&args, sizeof args, 0));
+        return 0;
+    }
+    case '@': {
+        /* scripts/test-native-supervision.py runs this with [access] uid =
+         * 1000 and gid = 1000 while the workload runs as another host uid. A
+         * file the workload made reads as owned by geteuid and getegid
+         * through every stat-family call; /scenario (root's) and
+         * /other-owned (4242:4243) keep their owners. */
+        unsigned int euid = (unsigned int)call3(107, 0, 0, 0);
+        print_owner("process", "geteuid", 0, euid, (unsigned int)call3(108, 0, 0, 0));
+        call3(3, call4(2, (word)"/tmp/owner-probe", 0x241 /* O_WRONLY|O_CREAT|O_TRUNC */,
+                       0644, 0), 0, 0);
+        report_owners("own", "/tmp/owner-probe");
+        report_owners("root", "/scenario");
+        report_owners("other", "/other-owned");
+        /* A statx with a NULL buffer fails with EFAULT and must not make the
+         * next fstat be read as a struct statx. */
+        unsigned int st[36];
+        long null_statx = call5(332, (word)-100, (word)"/tmp/owner-probe", 0,
+                                0x7ff /* STATX_BASIC_STATS */, 0);
+        long probe = call3(2, (word)"/tmp/owner-probe", 0 /* O_RDONLY */, 0);
+        long probed = call3(5, probe, (word)st, 0);
+        print_result("GINUX_FIXTURE: statx-null-buffer=", null_statx);
+        print_owner("own", "fstat-after-null-statx", probed, st[7], st[8]);
+        print_result("GINUX_FIXTURE: own-mode-after-null-statx=", st[6] & 0170000);
         return 0;
     }
     case '6': {
