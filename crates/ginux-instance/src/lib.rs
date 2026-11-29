@@ -2446,7 +2446,8 @@ policy = "stop"
     #[test]
     fn execution_backend_override_intake_mapping_and_fail_closed() {
         let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
-        c.apply_override(b"execution.backend", b"\"interpreter\"").unwrap();
+        c.apply_override(b"execution.backend", b"\"interpreter\"")
+            .unwrap();
         assert!(matches!(c.execution_backend, ExecutionBackend::Interpreter));
         // ptrace pairings are refused under the security profile
         assert!(matches!(
