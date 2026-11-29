@@ -311,6 +311,37 @@ sys_read = ["/"]
             "GINUX_FIXTURE: pidfd-open-ok=1", "GINUX_FIXTURE: pidfd-selector-preserved=1",
             "GINUX_FIXTURE: restarted-wait=1", "GINUX_FIXTURE: child-status=7",
             "GINUX_FIXTURE: signal-handled=1", "GINUX_FIXTURE: helper-wait=1"], code, out)
+        # A child's exit interrupts each timed call (under ptrace its SIGCHLD,
+        # ignored by default, stops the task). poll, relative clock_nanosleep
+        # and a timed futex wait return ERESTART_RESTARTBLOCK and continue as
+        # restart_syscall, admitted as the continuation of the call under the
+        # operation that admitted it. Each runs to its timeout, a poll
+        # interrupted twice too. With a SIGCHLD handler the poll returns
+        # EINTR; restart_syscall on its own, also right after the handler
+        # ran, stays unknown to the contract (ENOSYS).
+        code, out = run("%-restart", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        operations = {"7": "syscall.poll", "230": "syscall.clock_nanosleep",
+                      "202": "syscall.futex"}
+        continuations = [(line.split(" restart-of=", 1)[1].split()[0],
+                          line.split(" operation=", 1)[1].split()[0])
+                         for line in out.splitlines()
+                         if "surface=restart-continuation" in line]
+        check("interrupted timed calls continue through restart_syscall", code == 0
+              and fixture == ["GINUX_FIXTURE: restart-bare=-38",
+                              "GINUX_FIXTURE: restart-poll=0",
+                              "GINUX_FIXTURE: restart-clock-nanosleep=0",
+                              "GINUX_FIXTURE: restart-futex=-110",
+                              "GINUX_FIXTURE: restart-poll-twice=0",
+                              "GINUX_FIXTURE: restart-handler-installed=0",
+                              "GINUX_FIXTURE: restart-handled-poll=-4",
+                              "GINUX_FIXTURE: restart-handled-bare=-38",
+                              "GINUX_FIXTURE: restart-handler-ran=1"]
+              and set(operations) <= {number for number, _ in continuations}
+              # One poll interrupted once and one twice: at least three.
+              and sum(number == "7" for number, _ in continuations) >= 3
+              and all(operations.get(number) == operation
+                      for number, operation in continuations), code, out)
         credential_config = work / "credential.toml"
         credential_config.write_text(configured.read_text().replace(
             '[network]\nbackend = "none"', '[network]\nbackend = "shared"'))

@@ -5,7 +5,9 @@ use core::arch::global_asm;
 use core::cell::Cell;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use ginux_contract::{Action as ContractAction, AuditBudget, AuditDisposition, EffectiveContract};
+use ginux_contract::{
+    Action as ContractAction, AuditBudget, AuditDisposition, EffectiveContract, EffectiveRule,
+};
 use ginux_core::{
     balanced_arguments_allowed, balanced_identity_result, balanced_mediated_result,
     balanced_surface, decide, decide_systemd, systemd_surface, Action, SYS_EXIT, SYS_EXIT_GROUP,
@@ -3411,6 +3413,11 @@ struct NativeSupervisorTask {
     awaiting_exit: bool,
     override_exit: bool,
     override_result: i64,
+    // The admitted call now running on the host and the rule that admitted
+    // it, and the call the kernel left a restart block for (see
+    // NativeRestartBlock).
+    entry_call: Option<NativeRestartBlock>,
+    restart_block: Option<NativeRestartBlock>,
     pending_console_open: bool,
     pending_console_duplicate: i8,
     pending_console_cloexec: bool,
@@ -3455,6 +3462,33 @@ struct NativeSupervisorTask {
     tracing: bool,
     limits: [[u64; 2]; 16],
 }
+
+/// An admitted call the kernel interrupted with ERESTART_RESTARTBLOCK (a
+/// timed poll, nanosleep, relative clock_nanosleep or timed futex wait that a
+/// signal or a stop interrupted). When no handler runs, Linux resumes it at
+/// the task's next entry as restart_syscall, which continues the call from
+/// the kernel's restart block. That entry is admitted as the continuation of
+/// this call under the rule that admitted it; any other entry first ends the
+/// continuation (a handler's calls, its rt_sigreturn included: after a
+/// handler Linux returns EINTR instead), and restart_syscall is never
+/// admitted on its own.
+#[derive(Clone, Copy)]
+struct NativeRestartBlock {
+    syscall: u64,
+    rule: EffectiveRule,
+    // The instruction after the interrupted `syscall`, where Linux's restart
+    // re-enters (it rewinds the frame by the 2-byte instruction).
+    rip: u64,
+}
+
+/// The calls whose interruption leaves a restart block: poll, nanosleep,
+/// futex (a timed wait) and clock_nanosleep (a relative sleep).
+const fn native_restart_block_call(syscall: u64) -> bool {
+    matches!(syscall, 7 | 35 | 202 | 230)
+}
+
+const SYS_RESTART_SYSCALL: u64 = 219;
+const ERESTART_RESTARTBLOCK: i64 = -516;
 
 #[derive(Clone, Copy)]
 struct NativeScmRightsCleanup {
@@ -6026,6 +6060,8 @@ fn supervise_native(
         awaiting_exit: false,
         override_exit: false,
         override_result: 0,
+        entry_call: None,
+        restart_block: None,
         pending_console_open: false,
         pending_console_duplicate: 0,
         pending_console_cloexec: false,
@@ -6378,6 +6414,8 @@ fn supervise_native(
                 awaiting_exit: false,
                 override_exit: false,
                 override_result: 0,
+                entry_call: None,
+                restart_block: None,
                 pending_console_open: false,
                 pending_console_duplicate: 0,
                 pending_console_cloexec: false,
@@ -6664,6 +6702,20 @@ fn supervise_native(
             let syscall = registers.orig_rax;
             entry_registers = Some(registers);
             Some(syscall)
+        } else {
+            None
+        };
+
+        // Every syscall entry ends a pending continuation; only the
+        // restart_syscall entry that directly follows the interrupted call
+        // continues it (handled below).
+        let restart_block = if seccomp_entry {
+            if let Some(stored) = tasks[task_index].as_mut() {
+                stored.entry_call = None;
+                stored.restart_block = None;
+            }
+            task.entry_call = None;
+            task.restart_block.take()
         } else {
             None
         };
@@ -7013,6 +7065,13 @@ fn supervise_native(
             continue;
         }
 
+        // An exit that ends a path, network or clone replay restores the
+        // caller's frame around the private call's result; it is never the
+        // plain exit of an interrupted call (see NativeRestartBlock).
+        let replay_exit = !seccomp_entry
+            && (task.path_call.phase != native_path::Phase::Idle
+                || task.network_call.phase != native_network::Phase::Idle
+                || task.clone_call.phase != native_clone::Phase::Idle);
         if !seccomp_entry && task.awaiting_exit && task.path_call.phase != native_path::Phase::Idle
         {
             use native_path::Phase;
@@ -7388,6 +7447,30 @@ fn supervise_native(
                     native_fail(instance, pid, b"native result override failed");
                 }
             }
+            // One of the restart-block calls that ran on the host as itself
+            // (not a replay, not rewritten) and returns ERESTART_RESTARTBLOCK
+            // left the kernel a restart block (see NativeRestartBlock); a
+            // continuation interrupted again keeps its original call.
+            let entry_call = task.entry_call.take();
+            task.restart_block = entry_call
+                .filter(|call| {
+                    let ran = if task.syscall == SYS_RESTART_SYSCALL {
+                        SYS_RESTART_SYSCALL
+                    } else {
+                        call.syscall
+                    };
+                    mode == 3
+                        && native_restart_block_call(call.syscall)
+                        && task.syscall == ran
+                        && registers.orig_rax == ran
+                        && !replay_exit
+                        && !reissued
+                        && registers.rax as i64 == ERESTART_RESTARTBLOCK
+                })
+                .map(|call| NativeRestartBlock {
+                    rip: registers.rip,
+                    ..call
+                });
             if !close_range_upper {
                 write_all(b"GINUX_NATIVE_AUDIT: sequence=");
                 write_u64(sequence);
@@ -7910,6 +7993,38 @@ fn supervise_native(
             native_fail(instance, pid, b"native seccomp syscall identity mismatch");
         }
         task.syscall = syscall;
+        if let Some(original) = restart_block.filter(|original| {
+            mode == 3 && syscall == SYS_RESTART_SYSCALL && registers.rip == original.rip
+        }) {
+            // The kernel resumes the interrupted call from its restart block;
+            // it runs under the operation and rule that admitted the call.
+            write_all(b"GINUX_NATIVE_AUDIT: sequence=");
+            write_u64(sequence);
+            write_all(b" instance=");
+            write_all(audit_instance_id.as_bytes());
+            write_all(b" virtual-pid=");
+            write_u64(task.virtual_id.pid as u64);
+            write_all(b" contract=");
+            write_all(contract.digest());
+            write_all(b" operation=");
+            write_all(original.rule.operation.id.as_bytes());
+            write_all(b" policy-source=");
+            write_all(original.rule.source.as_bytes());
+            write_all(b" policy-rule=");
+            write_u64(original.rule.source_rule as u64);
+            write_all(b" phase=entry syscall=");
+            write_u64(syscall);
+            write_all(b" restart-of=");
+            write_u64(original.syscall);
+            line(b" action=mediate surface=restart-continuation");
+            task.entry_call = Some(original);
+            task.awaiting_exit = true;
+            tasks[task_index] = Some(task);
+            if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
+                native_fail(instance, pid, b"native restart continuation failed");
+            }
+            continue;
+        }
         let transfer_limit = if mode != 3 {
             match syscall {
                 0 | 17 => Some(1024 * 1024),
@@ -8746,6 +8861,11 @@ fn supervise_native(
             ginux_contract::syscall_semantic_operation(syscall, registers.rsi)
         };
         let contract_rule = contract.runtime_rule(syscall, semantic_operation);
+        task.entry_call = contract_rule.map(|rule| NativeRestartBlock {
+            syscall,
+            rule: *rule,
+            rip: 0,
+        });
         let contract_action = contract_rule
             .map(|rule| rule.action)
             .unwrap_or(ContractAction::Deny(38));
