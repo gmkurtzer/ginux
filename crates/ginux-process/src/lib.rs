@@ -2191,6 +2191,16 @@ mod tests {
     }
 
     #[test]
+    fn drop_capabilities_keeps_exactly_the_keep_mask_bits() {
+        let mut c = Credentials::root();
+        assert_eq!(c.capabilities, u64::MAX);
+        c.drop_capabilities(0b0101);
+        assert_eq!(c.capabilities, 0b0101);
+        c.drop_capabilities(0);
+        assert_eq!(c.capabilities, 0);
+    }
+
+    #[test]
     fn stdio_aliases_keep_their_origin() {
         let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
         let origin = |pipes: &PipeSpace<2, 8, 2>, task, fd| {
