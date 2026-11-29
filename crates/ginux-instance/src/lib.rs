@@ -3383,6 +3383,25 @@ failure = "stop"
     }
 
     #[test]
+    fn derive_contract_grants_device_read_and_write_yield_device_rules() {
+        let source = VALID.replace(
+            "[storage]",
+            "[contract.devices]\ndefault = \"deny\"\nread = [\"/dev/null\"]\nwrite = [\"/dev/zero\"]\ncreate = []\n\n[storage]",
+        );
+        let c = InstanceConfig::parse(source.as_bytes()).unwrap();
+        assert!(c
+            .contract_read
+            .as_slice()
+            .iter()
+            .any(|t| t.as_bytes() == b"device.**"));
+        assert!(c
+            .contract_write
+            .as_slice()
+            .iter()
+            .any(|t| t.as_bytes() == b"device.**"));
+    }
+
+    #[test]
     fn finish_preserves_explicit_workdir_and_rejects_partial_recipe() {
         let src = VALID.replace("id = \"demo\"", "id = \"demo\"\nworkdir = \"/custom\"");
         let c = InstanceConfig::parse(src.as_bytes()).unwrap();
