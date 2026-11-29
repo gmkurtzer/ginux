@@ -139,6 +139,27 @@ static void restart_handler(int signal)
     ++restart_signals;
 }
 
+/* Run NUMBER while CHILDREN children exit, 50 ms and 300 ms into it. Under
+ * ptrace a child's SIGCHLD, ignored by default, still interrupts the call; a
+ * timed poll, relative clock_nanosleep or timed futex wait then returns
+ * ERESTART_RESTARTBLOCK and Linux continues it as restart_syscall. */
+static long while_children_exit(int children, long number, word a, word b, word c, word d)
+{
+    static const word delays[2][2] = {{0, 50000000}, {0, 300000000}};
+    long pids[2] = {0, 0};
+    int status = 0;
+    for (int at = 0; at < children; ++at) {
+        pids[at] = call3(57, 0, 0, 0);
+        if (pids[at] == 0) {
+            call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)delays[at], 0);
+            call3(231, 0, 0, 0);
+        }
+    }
+    long result = call4(number, a, b, c, d);
+    for (int at = 0; at < children; ++at) call4(61, pids[at], (word)&status, 0, 0);
+    return result;
+}
+
 /* What a SIGUSR1 handler saw in its ucontext: count, rip, rax, rdi, rsi.
  * scripts/test-native-replay-signal.py reads it from the fixture's memory. */
 static volatile word replay_signal_context[5];
@@ -1865,6 +1886,50 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: child-status=", (status >> 8) & 0xff);
         print_result("GINUX_FIXTURE: signal-handled=", restart_signals > 0);
         print_result("GINUX_FIXTURE: helper-wait=", call4(61, helper, (word)&status, 0, 0) == helper);
+        return 0;
+    }
+    case '%': {
+        /* Each timed call below is interrupted by a child's exit and
+         * continues to its timeout: poll and clock_nanosleep return 0 and
+         * the futex wait ETIMEDOUT; a poll interrupted twice still times
+         * out. With a SIGCHLD handler the interrupted poll returns EINTR
+         * instead, and restart_syscall right after it, like restart_syscall
+         * on its own, stays unknown to the contract: ENOSYS. */
+        static const word sleep_for[2] = {1, 0};
+        static const word futex_timeout[2] = {1, 0};
+        static int futex_word = 0;
+        int fds[2] = {-1, -1}, status = 0;
+        print_result("GINUX_FIXTURE: restart-bare=", call3(219, 0, 0, 0));
+        if (call3(293, (word)fds, 0, 0) != 0) return 82;
+        int pollfd[2] = {fds[0], 1 /* events POLLIN, revents 0 */};
+        print_result("GINUX_FIXTURE: restart-poll=",
+                     while_children_exit(1, 7, (word)pollfd, 1, 1000, 0));
+        print_result("GINUX_FIXTURE: restart-clock-nanosleep=",
+                     while_children_exit(1, 230, 1 /* CLOCK_MONOTONIC */, 0, (word)sleep_for, 0));
+        print_result("GINUX_FIXTURE: restart-futex=",
+                     while_children_exit(1, 202, (word)&futex_word, 128 /* FUTEX_WAIT_PRIVATE */,
+                                         0, (word)futex_timeout));
+        print_result("GINUX_FIXTURE: restart-poll-twice=",
+                     while_children_exit(2, 7, (word)pollfd, 1, 1000, 0));
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)restart_handler, 0x04000000 /* SA_RESTORER */, (word)sigchld_restorer, 0};
+        print_result("GINUX_FIXTURE: restart-handler-installed=",
+                     call4(13, 17 /* SIGCHLD */, (word)&action, 0, 8));
+        /* restart_syscall right after the handled interruption, with no
+         * other call between: the handler's rt_sigreturn ended any
+         * continuation (Linux itself answers EINTR). */
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            static const word delay[2] = {0, 50000000};
+            call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)delay, 0);
+            call3(231, 0, 0, 0);
+        }
+        long handled_poll = call4(7, (word)pollfd, 1, 1000, 0);
+        long handled_bare = call3(219, 0, 0, 0);
+        call4(61, child, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: restart-handled-poll=", handled_poll);
+        print_result("GINUX_FIXTURE: restart-handled-bare=", handled_bare);
+        print_result("GINUX_FIXTURE: restart-handler-ran=", restart_signals > 0);
         return 0;
     }
     case 'e': {
