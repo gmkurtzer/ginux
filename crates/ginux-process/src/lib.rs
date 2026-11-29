@@ -1997,6 +1997,23 @@ mod tests {
     }
 
     #[test]
+    fn reap_thread_retires_only_exited_non_leader_threads() {
+        let mut table: ProcessTable<4> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let parent = table.fork(init).unwrap();
+        let thread = table.clone_thread(parent).unwrap();
+        // a running thread is not reapable yet
+        assert!(table.reap_thread(thread).is_err());
+        // once signaled dead, the non-leader thread retires and its slot empties
+        table.signaled(thread, 9).unwrap();
+        table.reap_thread(thread).unwrap();
+        assert!(table.view(thread).is_err());
+        // a process leader is never waitable through reap_thread, even when exited
+        table.exit(parent, 0).unwrap();
+        assert!(table.reap_thread(parent).is_err());
+    }
+
+    #[test]
     fn exec_keeps_pending_signals_and_mask() {
         let mut table: ProcessTable<2> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
