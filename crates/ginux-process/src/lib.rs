@@ -2431,4 +2431,14 @@ mod tests {
         timers.update(150);
         assert_eq!(timers.read(early), Ok(1));
     }
+
+    #[test]
+    fn set_cloexec_targets_only_the_named_fd() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        pipes.duplicate(1, 0, 5, false).unwrap();
+        pipes.duplicate(1, 0, 6, false).unwrap();
+        pipes.set_cloexec(1, 5, true).unwrap();
+        assert!(pipes.lookup(1, 5).unwrap().cloexec);
+        assert!(!pipes.lookup(1, 6).unwrap().cloexec);
+    }
 }
