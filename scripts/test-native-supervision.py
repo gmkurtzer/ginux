@@ -475,6 +475,70 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: credential-wait=0", "GINUX_FIXTURE: credential-recv=1",
             "GINUX_FIXTURE: credential-pid=1", "GINUX_FIXTURE: credential-uid=1",
             "GINUX_FIXTURE: credential-gid=1"], code, out)
+        # A denied file's timestamps and extended attributes stay as they
+        # were through a descriptor (futimens, AT_EMPTY_PATH, fsetxattr,
+        # fremovexattr), a path, a directory descriptor and a followed
+        # symlink; the same calls on an allowed file, and utimensat on the
+        # symlink itself, still work. AT_EMPTY_PATH (also with AT_FDCWD) is judged
+        # by the file or directory it acts on; a pipe is refused.
+        metadata_config = work / "metadata-deny.toml"
+        metadata_config.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/deny"]\n', 1))
+        (root / "deny").mkdir()
+        denied_file, allowed_file = root / "deny/file", root / "allowed"
+        for path in (denied_file, allowed_file):
+            path.write_bytes(b"m")
+            os.chown(path, 65534, 65534)
+            os.utime(path, (1500000000, 1500000000))
+        (root / "allowdir").mkdir()
+        os.chown(root / "allowdir", 65534, 65534)
+        os.utime(root / "allowdir", (1500000000, 1500000000))
+        os.utime(root / "deny", (1500000000, 1500000000))
+        os.chown(root / "deny", 65534, 65534)
+        for path in (denied_file, allowed_file):
+            path.chmod(0o644)
+        (root / "via-link").symlink_to("/deny/file")
+        os.lchown(root / "via-link", 65534, 65534)
+        try:
+            os.setxattr(denied_file, "user.ginux", b"keep")
+            xattrs_kept = lambda: os.getxattr(denied_file, "user.ginux") == b"keep"
+        except OSError:
+            # No user xattrs on this filesystem: Ginux must still answer
+            # EPERM, which the fixture lines below prove.
+            xattrs_kept = lambda: True
+        code, out = run("5-metadata-deny", metadata_config, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("write-deny covers utimensat, fsetxattr and fremovexattr", code == 0 and fixture == [
+            "GINUX_FIXTURE: metadata-futimens-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-relative-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-symlink-followed-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-empty-denied=-1",
+            "GINUX_FIXTURE: metadata-fsetxattr-denied=-1",
+            "GINUX_FIXTURE: metadata-fremovexattr-denied=-1",
+            "GINUX_FIXTURE: metadata-utimensat-allowed=0",
+            "GINUX_FIXTURE: metadata-futimens-allowed=0",
+            "GINUX_FIXTURE: metadata-utimensat-empty-allowed=0",
+            "GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=0",
+            "GINUX_FIXTURE: metadata-fchmodat2-empty-denied=-1",
+            "GINUX_FIXTURE: metadata-fchmodat2-empty-allowed=0",
+            "GINUX_FIXTURE: metadata-empty-pipe-denied=-1",
+            "GINUX_FIXTURE: metadata-cwd-chdir-allowed=0",
+            "GINUX_FIXTURE: metadata-cwd-empty-allowed=0",
+            "GINUX_FIXTURE: metadata-cwd-chdir-denied=0",
+            "GINUX_FIXTURE: metadata-cwd-empty-denied=-1"]
+            and (os.stat(denied_file).st_mode & 0o777) == 0o644
+            and (os.stat(allowed_file).st_mode & 0o777) == 0o600
+            and os.stat(root / "allowdir").st_mtime == 1000000000
+            and os.stat(root / "deny").st_mtime == 1500000000
+            and os.stat(denied_file).st_mtime == 1500000000
+            and os.stat(denied_file).st_atime == 1500000000 and xattrs_kept()
+            and os.stat(allowed_file).st_mtime == 1000000000
+            and os.lstat(root / "via-link").st_mtime == 1000000000, code, out)
+        shutil.rmtree(root / "deny")
+        shutil.rmtree(root / "allowdir")
+        for name in ("allowed", "via-link"):
+            (root / name).unlink()
         denied = work / "denied-waitid.toml"
         denied.write_text(configured.read_text().replace('allow = ["*"]\ndeny = []',
                                                        'allow = ["*"]\ndeny = ["waitid"]'))
