@@ -2421,6 +2421,53 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_rights_pin_create_and_metadata_syscall_classes() {
+        let mk = |syscall| {
+            let cap = Capability::new(
+                CapabilityKind::Root,
+                7,
+                11,
+                13,
+                ObjectId {
+                    device: 17,
+                    inode: 19,
+                },
+                Rights::LOOKUP.union(Rights::READ),
+            );
+            let typed = |kind| Capability { kind, ..cap };
+            CallContext::x86_64(
+                syscall,
+                [0; 6],
+                TaskContext {
+                    host: 23,
+                    virtual_id: 29,
+                    generation: 31,
+                },
+                InstanceContext {
+                    identity: 7,
+                    lifetime: 11,
+                    root_generation: 13,
+                },
+                AuthorityContext {
+                    root: cap,
+                    cwd: typed(CapabilityKind::WorkingDirectory),
+                    descriptor_table: typed(CapabilityKind::DescriptorTable),
+                    cwd_generation: 5,
+                    descriptor_generation: 5,
+                },
+                ContractAuthorization::Mediate,
+            )
+        };
+        assert!(descriptor_required_rights(&mk(22)).contains(Rights::CREATE));
+        assert!(descriptor_required_rights(&mk(436)).contains(Rights::CREATE));
+        assert!(descriptor_required_rights(&mk(5)).contains(Rights::METADATA));
+        assert!(descriptor_required_rights(&mk(451)).contains(Rights::METADATA));
+        // neither class leaks into the other
+        assert!(!descriptor_required_rights(&mk(22)).contains(Rights::METADATA));
+        assert!(!descriptor_required_rights(&mk(5)).contains(Rights::CREATE));
+    }
+
+    #[test]
     fn rights_constants_pin_exact_bit_positions() {
         assert_eq!(Rights::LOOKUP, Rights(1 << 0));
         assert_eq!(Rights::READ, Rights(1 << 1));
