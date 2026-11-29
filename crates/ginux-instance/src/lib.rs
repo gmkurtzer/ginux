@@ -3454,4 +3454,23 @@ failure = "stop"
         assert_eq!(c.kernel_proc_read.as_slice().len(), 1);
         assert_eq!(c.kernel_proc_read.as_slice()[0].as_bytes(), b"/proc/**");
     }
+
+    #[test]
+    fn port_forward_conflicts_requires_attachment_and_external_pair() {
+        // same protocol+attachment but different external AND different internal:
+        // the (attachment && external) clause must stay false; only internal equality conflicts.
+        assert!(!port_forward_conflicts(
+            b"tcp/lo/8080/80",
+            b"tcp/lo/9090/81"
+        ));
+        // same attachment+external pair conflicts even with different internal
+        assert!(port_forward_conflicts(b"tcp/lo/8080/80", b"tcp/lo/8080/81"));
+        // same internal conflicts even with different external
+        assert!(port_forward_conflicts(b"tcp/lo/8080/80", b"tcp/lo/9090/80"));
+        // different protocol never conflicts
+        assert!(!port_forward_conflicts(
+            b"tcp/lo/8080/80",
+            b"udp/lo/8080/80"
+        ));
+    }
 }
