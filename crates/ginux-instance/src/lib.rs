@@ -2444,6 +2444,28 @@ policy = "stop"
     }
 
     #[test]
+    fn execution_backend_override_intake_mapping_and_fail_closed() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        c.apply_override(b"execution.backend", b"\"interpreter\"")
+            .unwrap();
+        assert!(matches!(c.execution_backend, ExecutionBackend::Interpreter));
+        // ptrace pairings are refused under the security profile
+        assert!(matches!(
+            c.apply_override(b"execution.backend", b"\"ptrace-native\""),
+            Err(ConfigError::UnsupportedExecution)
+        ));
+        assert!(matches!(
+            c.apply_override(b"execution.backend", b"\"ptrace-sysemu\""),
+            Err(ConfigError::UnsupportedExecution)
+        ));
+        // unknown backend names are refused fail-closed
+        assert!(matches!(
+            c.apply_override(b"execution.backend", b"\"bogus\""),
+            Err(ConfigError::InvalidValue)
+        ));
+    }
+
+    #[test]
     fn parses_and_normalizes_versioned_config() {
         let config = InstanceConfig::parse(VALID.as_bytes()).unwrap();
         assert_eq!(config.schema_version, 1);
