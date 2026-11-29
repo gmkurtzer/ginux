@@ -108,6 +108,23 @@ sys_read = ["/"]
         check("fork denied", code == 0 and "GINUX_FIXTURE: fork=-38\n" in out
               and "unsupervised child ran" not in out and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
+        # A link target of 512 bytes or more must not be resolved from its
+        # first 512 bytes: the full target reaches the denied directory.
+        (root / "denied").mkdir(exist_ok=True)
+        (root / "denied").chmod(0o777)
+        (root / "denied/file").write_text("keep")
+        (root / "denied/file").chmod(0o666)
+        denied_write = work / "denied-write.toml"
+        denied_write.write_text(configured.read_text().replace(
+            'write = ["/"]\n', 'write = ["/"]\ndeny = ["/denied"]\n', 1))
+        if denied_write.read_text() == configured.read_text():
+            raise RuntimeError("write deny was not added to the configuration")
+        code, out = run("3", denied_write, configured_launch=True)
+        check("long link target write denied", code == 0
+              and "GINUX_FIXTURE: long-link-setup=1\n" in out
+              and "GINUX_FIXTURE: long-link-open=-1\n" in out
+              and (root / "denied/file").read_text() == "keep", code, out)
+
         # fcntl cannot make the host kernel signal another process.
         code, out = run("guard")
         check("signal-driven I/O refused", code == 0
@@ -557,6 +574,35 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: sibling-deferred=1",
             "GINUX_FIXTURE: mutation-result=0",
             "GINUX_FIXTURE: sibling-console=1"], proc.returncode, out)
+
+        # With a write-deny list, paths over 511 bytes are judged like short
+        # ones: allowed long creates succeed, whole or relative to a long
+        # cwd, and a denied one is refused by the policy and leaves no file.
+        long_deny = work / "long-path-deny.toml"
+        long_deny.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/tmp/long-denied"]\n', 1))
+        if long_deny.read_text() == configured.read_text():
+            raise RuntimeError("write deny was not added to the configuration")
+        long_dirs = {}
+        for base in ("long-allowed", "long-denied"):
+            directory = root / "tmp" / base
+            for level in range(7):
+                if level:
+                    directory = directory / ("n" * 100)
+                directory.mkdir()
+                os.chown(directory, 65534, 65534)
+            long_dirs[base] = directory
+        code, out = run("8-long-deny-paths", long_deny, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("write deny judges paths over 511 bytes", code == 0 and fixture == [
+            "GINUX_FIXTURE: long-mkdir=0",
+            "GINUX_FIXTURE: long-allowed-write=1",
+            "GINUX_FIXTURE: long-denied-write=-1",
+            "GINUX_FIXTURE: long-relative-write=1"]
+              and "GINUX_POLICY_PATH: requested=/tmp/long-denied/nnn" in out
+              and (long_dirs["long-allowed"] / "made/file").is_file()
+              and (long_dirs["long-allowed"] / "made/relative").is_file()
+              and not (long_dirs["long-denied"] / "file").exists(), code, out)
         # Every descriptor the supervisor tracks as the console, and the
         # vectored and positional writes on it, belong to device.console.write.
         denied_console = work / "denied-console-write.toml"
