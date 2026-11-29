@@ -9629,7 +9629,25 @@ fn supervise_native(
                             })
                             .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
                     })
-                    .or_else(|| native_virtual_kernel_link(path, task.virtual_id, &mut target));
+                    .or_else(|| {
+                        // A standard stream that is not tracked as the console
+                        // is not /dev/console either.
+                        let not_console = native_virtual_proc_fd_number(path, task.virtual_id)
+                            .is_some_and(|fd| {
+                                fd <= 2
+                                    && !native_fd_contains(
+                                        &descriptor_tables[task.descriptor_table].console_fds,
+                                        fd,
+                                    )
+                            });
+                        if not_console {
+                            let link = b"/memfd:ginux-instance";
+                            target[..link.len()].copy_from_slice(link);
+                            Some(link.len())
+                        } else {
+                            native_virtual_kernel_link(path, task.virtual_id, &mut target)
+                        }
+                    });
                 let (address, capacity) = if syscall == 89 {
                     (registers.rsi as usize, registers.rdx as usize)
                 } else {
@@ -10761,7 +10779,20 @@ fn supervise_native(
                     native_fail(instance, pid, b"native executor resume failed");
                 }
             }
-            Action::Mediate if mode == 3 && syscall == 5 && registers.rdi <= 2 => {
+            // Only a descriptor tracked as the console has the virtual
+            // console's status (and /dev/console as its readlink target,
+            // below). Any other one, a standard stream included,
+            // gets the kernel's answer: a pipe duplicated onto 1 is a FIFO,
+            // and a closed descriptor is EBADF (git checks fstat(1) before
+            // closing a stdout that pack-objects already closed).
+            Action::Mediate
+                if mode == 3
+                    && syscall == 5
+                    && native_fd_contains(
+                        &descriptor_tables[task.descriptor_table].console_fds,
+                        registers.rdi as u32 as usize,
+                    ) =>
+            {
                 let stat = virtual_console_stat();
                 let allowed = write_tracee_bytes(host_pid, registers.rsi as usize, &stat);
                 write_all(b"emulate surface=virtual-console-stat result=");
@@ -10812,7 +10843,14 @@ fn supervise_native(
                         host_pid,
                         registers.rdi as usize,
                         b"/proc/self/fd/2",
-                    )) =>
+                    ))
+                    && tracee_proc_self_fd_number(host_pid, registers.rdi as usize)
+                        .is_some_and(|fd| {
+                            native_fd_contains(
+                                &descriptor_tables[task.descriptor_table].console_fds,
+                                fd,
+                            )
+                        }) =>
             {
                 let target = b"/dev/console";
                 let count = core::cmp::min(target.len(), registers.rdx as usize);

@@ -1601,6 +1601,46 @@ long native_fixture_main(const word *stack)
         replay_signal_blocking_send(1);
         return 0;
     }
+    case '7': {
+        /* fstat on a standard stream is the supervisor's virtual console
+         * status only while the descriptor is tracked as the console (stdin
+         * here); a pipe, or a closed descriptor, gets the kernel's answer.
+         * The child reports in its exit status: 1 fstat(1) is a FIFO, 2 a
+         * FIFO read end dup2'd over the console stdin is a FIFO, 4 fstat(1)
+         * is EBADF after close(1). */
+        word stat[18];
+        print_result("GINUX_FIXTURE: console-stdin-virtual=",
+                     call3(5, 0, (word)stat, 0) == 0 && ((unsigned)stat[3] & 0170000) == 0020000
+                         && stat[5] == 0x500);
+        print_result("GINUX_FIXTURE: stdout-pipe-fifo=",
+                     call3(5, 1, (word)stat, 0) == 0 && ((unsigned)stat[3] & 0170000) == 0010000);
+        /* readlink of /proc/self/fd/N names /dev/console only for the console. */
+        char link[32];
+        long length = call3(89, (word)"/proc/self/fd/0", (word)link, sizeof link);
+        print_result("GINUX_FIXTURE: readlink-console=",
+                     length == 12 && link[0] == '/' && link[5] == 'c' && link[11] == 'e');
+        length = call3(89, (word)"/proc/self/fd/1", (word)link, sizeof link);
+        print_result("GINUX_FIXTURE: readlink-pipe-not-console=",
+                     !(length == 12 && link[0] == '/' && link[5] == 'c' && link[11] == 'e'));
+        int pipe[2] = {-1, -1};
+        if (call3(293, (word)pipe, 0x80000 /* O_CLOEXEC */, 0) != 0) return 82;
+        long pid = call3(57, 0, 0, 0);
+        if (pid == 0) {
+            long code = 0;
+            if (call3(5, 1, (word)stat, 0) == 0 && ((unsigned)stat[3] & 0170000) == 0010000)
+                code |= 1;
+            if (call3(33, pipe[0], 0, 0) == 0 && call3(5, 0, (word)stat, 0) == 0
+                && ((unsigned)stat[3] & 0170000) == 0010000)
+                code |= 2;
+            call3(3, 1, 0, 0);
+            if (call3(5, 1, (word)stat, 0) == -9) code |= 4;
+            call3(231, code, 0, 0);
+        }
+        int status = 0;
+        long waited = call4(61, pid, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: child-std-streams=", waited == pid ? (status >> 8) & 0xff : -1);
+        return 0;
+    }
 #ifdef CLONE_SNAPSHOT_COLLISION
     case 'k': {
         struct { word flags, pidfd, child_tid, parent_tid, exit_signal, stack,
