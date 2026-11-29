@@ -39,16 +39,31 @@ repetitions=$(config_value "$suite" repetitions)
 vcpus=$(config_value "$suite" vcpus)
 workloads=$(config_value "$suite" workloads)
 
-awk -F '\t' -v repetitions="$repetitions" -v allocations="$vcpus" -v workloads="$workloads" '
+GINUX_GATE15_CONFIG_DIR="$config_dir" awk -F '\t' \
+    -v repetitions="$repetitions" -v allocations="$vcpus" -v workloads="$workloads" '
     BEGIN {
         expected_header = "mode\tpair\tworkload\tvcpus\tthreads\trepetition\tdirection\tunit\tvalue"
         split(allocations, allocation, ",")
         split(workloads, workload, ",")
         for (w in workload) {
+            load_metric(workload[w])
             for (a in allocation) {
                 add_expected(workload[w], allocation[a], 1)
                 if (allocation[a] != 1) add_expected(workload[w], allocation[a], allocation[a])
             }
+        }
+    }
+    function load_metric(name,    path, line, field, status) {
+        path = ENVIRON["GINUX_GATE15_CONFIG_DIR"] "/" name ".conf"
+        while ((status = (getline line < path)) > 0) {
+            split(line, field, "=")
+            if (field[1] == "direction") direction[name] = field[2]
+            if (field[1] == "unit") unit[name] = field[2]
+        }
+        close(path)
+        if (status < 0 || direction[name] == "" || unit[name] == "") {
+            print "cannot read Gate 15 metric from " path > "/dev/stderr"
+            exit 2
         }
     }
     function add_expected(workload_name, vcpu_count, thread_count,    repetition, key) {
@@ -80,9 +95,10 @@ awk -F '\t' -v repetitions="$repetitions" -v allocations="$vcpus" -v workloads="
             print "duplicate Gate 15 row at line " NR > "/dev/stderr"
             exit 2
         }
-        if ($7 != "higher" && $7 != "lower") {
-            print "invalid Gate 15 direction at line " NR > "/dev/stderr"
-            exit 2
+        if ($7 != direction[$3] || $8 != unit[$3]) {
+            printf "invalid Gate 15 metric at line %d (%s): expected %s %s, got %s %s\n", \
+                NR, $3, direction[$3], unit[$3], $7, $8 > "/dev/stderr"
+            invalid_metric = 1
         }
         if ($9 !~ /^[0-9]+([.][0-9]+)?$/ || $9 + 0 <= 0) {
             print "invalid Gate 15 value at line " NR > "/dev/stderr"
@@ -90,7 +106,7 @@ awk -F '\t' -v repetitions="$repetitions" -v allocations="$vcpus" -v workloads="
         }
     }
     END {
-        if (NR == 1) exit 2
+        if (invalid_metric || NR == 1) exit 2
         for (key in expected) {
             if (!seen[key]) {
                 print "missing Gate 15 row" > "/dev/stderr"
