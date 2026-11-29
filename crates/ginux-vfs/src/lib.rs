@@ -919,6 +919,18 @@ mod tests {
     }
 
     #[test]
+    fn write_enforces_the_exact_file_size_boundary() {
+        let bytes = index_bytes();
+        let mut vfs: VirtualFs<'_, Reader, 4, 32, 4> =
+            VirtualFs::new(Index::new(&bytes).unwrap(), Reader(*b"BASETOOL"));
+        let fd = vfs.open(b"/bin/../new", O_WRITE | O_CREATE).unwrap();
+        // a write ending exactly at FILE_SIZE is admitted
+        assert_eq!(vfs.write(fd, &[b'x'; 32]), Ok(32));
+        // one byte past the limit is rejected
+        assert_eq!(vfs.write(fd, b"x"), Err(VfsError::FileTooLarge));
+    }
+
+    #[test]
     fn failed_copy_up_preserves_image_contents_and_overlay_capacity() {
         struct FailingReader(bool);
         impl BaseReader for FailingReader {
