@@ -532,6 +532,28 @@ long native_fixture_main(const word *stack)
                      death_statuses[1] == 0 && death_moved == 0);
         return death_passed ? 0 : 108;
     }
+    case '3': {
+        /* A link target of 512 bytes or more, reaching a denied directory by
+         * way of a short-looking prefix: /tmp///...///x/../../denied/file. */
+        static char target[600];
+        const char tail[] = "/../../denied/file";
+        word length = 0;
+        target[length++] = '/';
+        target[length++] = 't';
+        target[length++] = 'm';
+        target[length++] = 'p';
+        while (length < 511) target[length++] = '/';
+        target[length++] = 'x';
+        for (word at = 0; tail[at]; ++at) target[length++] = tail[at];
+        target[length] = 0;
+        long made = call3(83, (word)"/tmp/x", 0700, 0);
+        long linked = call3(88, (word)target, (word)"/tmp/l", 0);
+        long fd = call3(2, (word)"/tmp/l", 01 | 01000 /* O_WRONLY|O_TRUNC */, 0);
+        print_result("GINUX_FIXTURE: long-link-setup=", made == 0 && linked == 0);
+        print_result("GINUX_FIXTURE: long-link-open=", fd);
+        if (fd >= 0) call3(3, fd, 0, 0);
+        return 0;
+    }
     case 'f': {
         /* fork: the native loop has no child supervision, so it must be denied. */
         long pid = call3(57, 0, 0, 0);
@@ -1826,6 +1848,39 @@ long native_fixture_main(const word *stack)
         word exec_argv[] = {(word)"/usr/bin/bash", (word)"after-exec", 0}, exec_env[] = {0};
         print_result("GINUX_FIXTURE: exec=",
                      call3(59, (word)"/usr/bin/bash", (word)exec_argv, (word)exec_env));
+        return 0;
+    }
+    case '8': {
+        /* scripts/test-native-supervision.py denies writes below
+         * /tmp/long-denied and makes six 100-byte directories below it and
+         * below /tmp/long-allowed, so each path here is over 600 bytes. A
+         * long write path, given whole or relative to a long cwd, is judged
+         * by the write-deny list like a short one. */
+        static char allowed[720], denied[720];
+        char *const paths[2] = {allowed, denied};
+        const char *const bases[2] = {"/tmp/long-allowed", "/tmp/long-denied"};
+        word ends[2] = {0, 0};
+        for (int which = 0; which < 2; ++which) {
+            word at = 0;
+            for (const char *base = bases[which]; *base; ++base) paths[which][at++] = *base;
+            for (int level = 0; level < 6; ++level) {
+                paths[which][at++] = '/';
+                for (int count = 0; count < 100; ++count) paths[which][at++] = 'n';
+            }
+            paths[which][at] = 0;
+            ends[which] = at;
+        }
+        for (const char *leaf = "/made"; *leaf; ++leaf) allowed[ends[0]++] = *leaf;
+        print_result("GINUX_FIXTURE: long-mkdir=", call3(83, (word)allowed, 0700, 0));
+        long cwd = call3(80, (word)allowed, 0, 0);
+        for (const char *leaf = "/file"; *leaf; ++leaf) allowed[ends[0]++] = *leaf;
+        for (const char *leaf = "/file"; *leaf; ++leaf) denied[ends[1]++] = *leaf;
+        long file = call3(2, (word)allowed, 0x41 /* O_WRONLY|O_CREAT */, 0600);
+        print_result("GINUX_FIXTURE: long-allowed-write=", file < 0 ? file : 1);
+        print_result("GINUX_FIXTURE: long-denied-write=",
+                     call3(2, (word)denied, 0x41, 0600));
+        file = cwd < 0 ? cwd : call3(2, (word)"relative", 0x41, 0600);
+        print_result("GINUX_FIXTURE: long-relative-write=", file < 0 ? file : 1);
         return 0;
     }
     case 'M': {

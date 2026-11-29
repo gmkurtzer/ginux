@@ -8463,7 +8463,7 @@ fn supervise_native(
                     if registers.rdi <= 2 {
                         false
                     } else {
-                        let mut target = [0u8; 512];
+                        let mut target = [0u8; NATIVE_PATH_MAX];
                         native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
                             .is_none_or(|length| {
                                 instance.config().filesystem_write_denied(&target[..length])
@@ -8974,7 +8974,7 @@ fn supervise_native(
                 _ => None,
             }
         };
-        let mut inotify_host_path = [0u8; 128];
+        let mut inotify_host_path = [0u8; NATIVE_PATH_MAX];
         let inotify_host_path_len = if mode == 3
             && syscall == 254
             && tracee_decimal_fd_path(host_pid, registers.rsi as usize)
@@ -9551,7 +9551,7 @@ fn supervise_native(
                     && virtual_path_len.is_some() =>
             {
                 let path = &virtual_path[..virtual_path_len.unwrap_or(0)];
-                let mut target = [0u8; 192];
+                let mut target = [0u8; NATIVE_PATH_MAX];
                 let target_len = native_virtual_proc_fd_number(path, task.virtual_id)
                     .and_then(|fd| {
                         native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64)
@@ -11064,7 +11064,7 @@ fn supervise_native(
                 let virtual_path =
                     native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
                         .map(|entry| &entry.path[..entry.path_len]);
-                let mut target = [0u8; 512];
+                let mut target = [0u8; NATIVE_PATH_MAX];
                 let target_len = if virtual_path.is_none() {
                     native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
                 } else {
@@ -13425,7 +13425,7 @@ fn native_proc_link_instance_target(
     native_buffer_append(&mut target_link, &mut target_len, suffix)?;
     target_link[target_len] = 0;
 
-    let mut root_target = [0u8; 256];
+    let mut root_target = [0u8; NATIVE_PATH_MAX];
     let root_count = unsafe {
         syscall4(
             ginux_core::SYS_READLINKAT as usize,
@@ -13435,7 +13435,7 @@ fn native_proc_link_instance_target(
             root_target.len(),
         )
     };
-    let mut target = [0u8; 512];
+    let mut target = [0u8; NATIVE_PATH_MAX];
     let target_count = unsafe {
         syscall4(
             ginux_core::SYS_READLINKAT as usize,
@@ -13445,7 +13445,12 @@ fn native_proc_link_instance_target(
             target.len(),
         )
     };
-    if root_count <= 0 || target_count < root_count {
+    // A target that fills the buffer may have been cut off; fail closed.
+    if root_count <= 0
+        || target_count < root_count
+        || root_count as usize >= root_target.len()
+        || target_count as usize >= target.len()
+    {
         return None;
     }
     let root_count = root_count as usize;
@@ -13468,21 +13473,24 @@ fn native_proc_link_instance_target(
     Some(suffix.len())
 }
 
+/// PATH_MAX: the longest path argument, NUL included, the kernel accepts.
+const NATIVE_PATH_MAX: usize = 4096;
+
 fn native_instance_path(
     host_pid: usize,
     dirfd: u64,
     address: usize,
     output: &mut [u8],
 ) -> Option<usize> {
-    let mut raw = [0u8; 512];
+    let mut raw = [0u8; NATIVE_PATH_MAX];
     let raw_len = read_tracee_c_string(host_pid, address, &mut raw)?;
     if raw_len == 0 {
         return None;
     }
-    let mut joined = [0u8; 768];
+    let mut joined = [0u8; 2 * NATIVE_PATH_MAX];
     let mut joined_len = 0usize;
     if raw[0] != b'/' {
-        let mut base = [0u8; 512];
+        let mut base = [0u8; NATIVE_PATH_MAX];
         let base_len = if dirfd as u32 == (-100i32) as u32 {
             native_proc_link_instance_target(host_pid, b"/cwd", &mut base)?
         } else {
@@ -13514,14 +13522,14 @@ fn native_resolve_instance_path(
     const MAX_SYMLINKS: usize = 40;
     const MAX_COMPONENTS: usize = 256;
 
-    let mut pending = [0u8; 1024];
+    let mut pending = [0u8; 2 * NATIVE_PATH_MAX];
     if path.len() > pending.len() {
         return None;
     }
     pending[..path.len()].copy_from_slice(path);
     let mut pending_len = path.len();
     let mut pending_offset = 0usize;
-    let mut resolved = [0u8; 512];
+    let mut resolved = [0u8; NATIVE_PATH_MAX];
     let mut resolved_len = 1usize;
     resolved[0] = b'/';
     let mut links = 0usize;
@@ -13568,7 +13576,7 @@ fn native_resolve_instance_path(
             break;
         }
 
-        let mut candidate = [0u8; 512];
+        let mut candidate = [0u8; NATIVE_PATH_MAX];
         let mut candidate_len = 0usize;
         if resolved_len > 1 {
             native_buffer_append(
@@ -13604,7 +13612,7 @@ fn native_resolve_instance_path(
             if links > MAX_SYMLINKS {
                 return None;
             }
-            let mut target = [0u8; 512];
+            let mut target = [0u8; NATIVE_PATH_MAX];
             let target_len = unsafe {
                 syscall4(
                     ginux_core::SYS_READLINKAT as usize,
@@ -13614,11 +13622,12 @@ fn native_resolve_instance_path(
                     target.len(),
                 )
             };
-            if target_len <= 0 {
+            // A target that fills the buffer may have been cut off; fail closed.
+            if target_len <= 0 || target_len as usize >= target.len() {
                 return None;
             }
             let target_len = target_len as usize;
-            let mut next = [0u8; 1024];
+            let mut next = [0u8; 2 * NATIVE_PATH_MAX];
             let mut next_len = 0usize;
             native_buffer_append(&mut next, &mut next_len, &target[..target_len])?;
             native_buffer_append(
@@ -13658,11 +13667,32 @@ fn native_write_path_denied(
     if config.filesystem_write_deny.as_slice().is_empty() {
         return false;
     }
-    let mut path = [0u8; 512];
+    native_write_path_resolved_denied(
+        config,
+        root_descriptor,
+        host_pid,
+        dirfd,
+        address,
+        follow_final,
+    )
+}
+
+/// The resolving part of native_write_path_denied. Its PATH_MAX buffers
+/// live in this frame only, entered when the deny list is not empty.
+#[inline(never)]
+fn native_write_path_resolved_denied(
+    config: &InstanceConfig,
+    root_descriptor: usize,
+    host_pid: usize,
+    dirfd: u64,
+    address: usize,
+    follow_final: bool,
+) -> bool {
+    let mut path = [0u8; 2 * NATIVE_PATH_MAX];
     let Some(length) = native_instance_path(host_pid, dirfd, address, &mut path) else {
         return true;
     };
-    let mut resolved = [0u8; 512];
+    let mut resolved = [0u8; NATIVE_PATH_MAX];
     let Some(resolved_len) = native_resolve_instance_path(
         root_descriptor,
         &path[..length],
@@ -13693,11 +13723,11 @@ fn native_setid_path_denied(
     if mode & 0o6000 == 0 {
         return false;
     }
-    let mut path = [0u8; 512];
+    let mut path = [0u8; 2 * NATIVE_PATH_MAX];
     let Some(length) = native_instance_path(host_pid, dirfd, address, &mut path) else {
         return true;
     };
-    let mut resolved = [0u8; 512];
+    let mut resolved = [0u8; NATIVE_PATH_MAX];
     let Some(resolved_len) =
         native_resolve_instance_path(root_descriptor, &path[..length], &mut resolved, true)
     else {
@@ -13714,7 +13744,7 @@ fn native_setid_fd_denied(config: &InstanceConfig, host_pid: usize, fd: usize, m
     if mode & 0o6000 == 0 {
         return false;
     }
-    let mut path = [0u8; 512];
+    let mut path = [0u8; NATIVE_PATH_MAX];
     let Some(length) = native_fd_instance_target(host_pid, fd, &mut path) else {
         return true;
     };
@@ -13728,11 +13758,11 @@ fn native_device_create_denied(
     dirfd: u64,
     address: usize,
 ) -> bool {
-    let mut path = [0u8; 512];
+    let mut path = [0u8; 2 * NATIVE_PATH_MAX];
     let Some(length) = native_instance_path(host_pid, dirfd, address, &mut path) else {
         return true;
     };
-    let mut resolved = [0u8; 512];
+    let mut resolved = [0u8; NATIVE_PATH_MAX];
     let Some(resolved_len) =
         native_resolve_instance_path(root_descriptor, &path[..length], &mut resolved, false)
     else {
@@ -13839,7 +13869,7 @@ fn native_fd_instance_target(host_pid: usize, fd: usize, output: &mut [u8]) -> O
     native_buffer_append_u32(&mut fd_link, &mut fd_link_len, u32::try_from(fd).ok()?)?;
     fd_link[fd_link_len] = 0;
 
-    let mut root_target = [0u8; 256];
+    let mut root_target = [0u8; NATIVE_PATH_MAX];
     let root_count = unsafe {
         syscall4(
             ginux_core::SYS_READLINKAT as usize,
@@ -13849,7 +13879,7 @@ fn native_fd_instance_target(host_pid: usize, fd: usize, output: &mut [u8]) -> O
             root_target.len(),
         )
     };
-    let mut fd_target = [0u8; 512];
+    let mut fd_target = [0u8; NATIVE_PATH_MAX];
     let fd_count = unsafe {
         syscall4(
             ginux_core::SYS_READLINKAT as usize,
@@ -13859,7 +13889,12 @@ fn native_fd_instance_target(host_pid: usize, fd: usize, output: &mut [u8]) -> O
             fd_target.len(),
         )
     };
-    if root_count <= 0 || fd_count < root_count {
+    // A target that fills the buffer may have been cut off; fail closed.
+    if root_count <= 0
+        || fd_count < root_count
+        || root_count as usize >= root_target.len()
+        || fd_count as usize >= fd_target.len()
+    {
         return None;
     }
     let root_count = root_count as usize;
