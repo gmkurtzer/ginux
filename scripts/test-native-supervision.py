@@ -552,6 +552,20 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                                       "GINUX_FIXTURE: writev-console=2"]
                   and (work / "console-output").read_bytes().startswith(b"K\nK\nK\n"), code, out)
 
+        # fstat of a standard stream, and readlink of /proc/self/fd/0-2, are
+        # the virtual console's only for a descriptor tracked as the console
+        # (the console stdin). stdout is a pipe here, and in a child a pipe dup2'd over stdin is a FIFO and
+        # a closed stdout is EBADF, all from the kernel.
+        with open(work / "console-output", "w+b") as console:
+            code, out = run("7-fstat-std-streams", configured, stdin=console)
+            fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+            check("standard streams are virtual only for the console", code == 0
+                  and fixture == ["GINUX_FIXTURE: console-stdin-virtual=1",
+                                  "GINUX_FIXTURE: stdout-pipe-fifo=1",
+                                  "GINUX_FIXTURE: readlink-console=1",
+                                  "GINUX_FIXTURE: readlink-pipe-not-console=1",
+                                  "GINUX_FIXTURE: child-std-streams=7"], code, out)
+
         # The protected null (240) and console (241) descriptors survive every
         # call that would close, replace or mark them close-on-exec, with
         # descriptor arguments read as 32 bits; a duplicate onto them fails
