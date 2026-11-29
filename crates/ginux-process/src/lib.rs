@@ -2433,6 +2433,18 @@ mod tests {
     }
 
     #[test]
+    fn retain_increments_live_pipe_and_ignores_out_of_range() {
+        let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
+        let id = pipes.create_pipe(1, 5, 6, false).unwrap();
+        let before = pipes.pipe_ends(id);
+        pipes.retain(id);
+        assert_eq!(pipes.pipe_ends(id), before + 1);
+        // out-of-range pipe id must be a safe no-op (guard short-circuits before indexing)
+        pipes.retain(3);
+        assert_eq!(pipes.pipe_ends(id), before + 1);
+    }
+
+    #[test]
     fn set_cloexec_targets_only_the_named_fd() {
         let mut pipes: PipeSpace<2, 8, 2> = PipeSpace::new();
         pipes.duplicate(1, 0, 5, false).unwrap();
