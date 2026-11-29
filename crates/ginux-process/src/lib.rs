@@ -1661,7 +1661,10 @@ mod tests {
         // an unprivileged caller may only reassert its current gid
         let mut user = Credentials::unprivileged(1000, 0);
         assert!(user.set_gid(0).is_ok());
-        assert!(matches!(user.set_gid(7777), Err(ProcessError::PermissionDenied)));
+        assert!(matches!(
+            user.set_gid(7777),
+            Err(ProcessError::PermissionDenied)
+        ));
     }
 
     #[test]
