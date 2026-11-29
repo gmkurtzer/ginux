@@ -11507,11 +11507,20 @@ fn supervise_native(
                     && registers.r8 == 0x400
                     && proc_link_source_fd.is_some() =>
             {
-                let result = native_link_tracee_fd_into_instance(
-                    host_pid,
-                    proc_link_source_fd.unwrap_or(usize::MAX),
-                    registers.r10 as usize,
-                );
+                // A descriptor whose file is outside the instance root, such
+                // as an inherited standard stream, gets no name inside it:
+                // EXDEV, as for a link across mounts. The descriptor barrier
+                // keeps N from changing before the link.
+                let result = if proc_fd_host_path_len.is_none() {
+                    -18
+                } else {
+                    native_link_tracee_fd_into_instance(
+                        host_pid,
+                        root_descriptor,
+                        proc_link_source_fd.unwrap_or(usize::MAX),
+                        registers.r10 as usize,
+                    )
+                };
                 write_all(b"emulate surface=virtual-proc-fd-link result=");
                 write_i64(result);
                 write_all(b"\n");
@@ -13972,11 +13981,26 @@ fn native_device_create_denied(
     config.device_create_denied(&resolved[..resolved_len])
 }
 
+/// Emulates systemd's propagation link, linkat(AT_FDCWD, "/proc/self/fd/N",
+/// AT_FDCWD, "/run/systemd/propagate/...", AT_SYMLINK_FOLLOW). The parent of
+/// the new name is opened from the instance root without following any
+/// symlink. A walk of /proc/<pid>/root/... keeps the supervisor's root, so
+/// `..` at the instance root, or an absolute symlink the workload planted
+/// on the path, would leave the instance.
 fn native_link_tracee_fd_into_instance(
     host_pid: usize,
+    root_descriptor: usize,
     source_fd: usize,
     destination_address: usize,
 ) -> i64 {
+    const SYS_OPENAT2_HOST: usize = 437;
+    const O_PATH: u64 = 0o10_000_000;
+    const O_CLOEXEC: u64 = 0o2_000_000;
+    // RESOLVE_NO_SYMLINKS also refuses magic links.
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+
     let mut source = [0u8; 96];
     let mut source_len = 0usize;
     if native_buffer_append(&mut source, &mut source_len, b"/proc/").is_none()
@@ -13999,51 +14023,62 @@ fn native_link_tracee_fd_into_instance(
     }
     source[source_len] = 0;
 
-    let mut instance_path = [0u8; 384];
+    let mut instance_path = [0u8; NATIVE_PATH_MAX];
     let Some(instance_path_len) =
         read_tracee_c_string(host_pid, destination_address, &mut instance_path)
     else {
         return -14;
     };
+    // `.` and `..` would let the name leave the propagation directory.
     if instance_path_len == 0
         || instance_path[0] != b'/'
         || !instance_path[..instance_path_len].starts_with(b"/run/systemd/propagate/")
+        || instance_path[..instance_path_len]
+            .split(|byte| *byte == b'/')
+            .any(|component| component == b"." || component == b"..")
     {
         return -1;
     }
-
-    let mut destination = [0u8; 512];
-    let mut destination_len = 0usize;
-    if native_buffer_append(&mut destination, &mut destination_len, b"/proc/").is_none()
-        || native_buffer_append_u32(
-            &mut destination,
-            &mut destination_len,
-            u32::try_from(host_pid).unwrap_or(u32::MAX),
-        )
-        .is_none()
-        || native_buffer_append(&mut destination, &mut destination_len, b"/root").is_none()
-        || native_buffer_append(
-            &mut destination,
-            &mut destination_len,
-            &instance_path[..instance_path_len],
-        )
-        .is_none()
-        || destination_len >= destination.len()
-    {
-        return -22;
+    // The new name follows the last slash; the read left it NUL-terminated.
+    // Ending the parent at that slash leaves it relative to the root.
+    let slash = instance_path[..instance_path_len]
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .unwrap_or(0);
+    if slash + 1 == instance_path_len {
+        return -2;
     }
-    destination[destination_len] = 0;
+    instance_path[slash] = 0;
 
-    unsafe {
+    let how = [
+        O_PATH | O_DIRECTORY_HOST as u64 | O_CLOEXEC,
+        0,
+        RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS,
+    ];
+    let parent = unsafe {
+        syscall4(
+            SYS_OPENAT2_HOST,
+            root_descriptor,
+            instance_path[1..].as_ptr() as usize,
+            how.as_ptr() as usize,
+            core::mem::size_of_val(&how),
+        )
+    };
+    if parent < 0 {
+        return parent as i64;
+    }
+    let result = unsafe {
         syscall5(
             ginux_core::SYS_LINKAT as usize,
             AT_FDCWD,
             source.as_ptr() as usize,
-            AT_FDCWD,
-            destination.as_ptr() as usize,
-            0x400,
+            parent as usize,
+            instance_path[slash + 1..].as_ptr() as usize,
+            AT_SYMLINK_FOLLOW,
         ) as i64
-    }
+    };
+    let _ = unsafe { syscall1(SYS_CLOSE_HOST, parent as usize) };
+    result
 }
 
 fn native_fd_instance_target(host_pid: usize, fd: usize, output: &mut [u8]) -> Option<usize> {
