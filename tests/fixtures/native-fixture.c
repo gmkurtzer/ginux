@@ -752,6 +752,93 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: locked-read-content=", matches);
         return 0;
     }
+    case '+': {
+        /* The supervisor makes systemd's propagation link, a linkat of
+         * /proc/self/fd/N to a name under /run/systemd/propagate, itself.
+         * /propagate-outside names a host directory the test owns, next to
+         * the instance root. Neither `..` nor a symlink the workload plants
+         * inside or in place of the propagation directory may take the link
+         * there, and fd 0, a host file outside the instance root, may not
+         * get a name. Links into real directories still work: of a file, of
+         * an O_TMPFILE file as systemd makes them, and with a name longer
+         * than 384 bytes. */
+        char outside[256], sources[2][32], long_path[448];
+        const char *prefix;
+        long fds[2], read;
+        word length;
+        long fd = call3(2, (word)"/propagate-outside", 0, 0);
+        if (fd < 0) return 90;
+        read = call3(0, fd, (word)outside, sizeof outside - 1);
+        call3(3, fd, 0, 0);
+        if (read <= 0) return 91;
+        outside[read] = 0;
+        fds[0] = call3(2, (word)"/tmp/propagate-file", 01101 /* O_WRONLY|O_CREAT|O_TRUNC */, 0644);
+        print_result("GINUX_FIXTURE: propagate-create=", fds[0] >= 0);
+        if (fds[0] < 0) return 92;
+        print_result("GINUX_FIXTURE: propagate-write=", call3(1, fds[0], (word)"propagated", 10));
+        print_result("GINUX_FIXTURE: propagate-mkdir=",
+                     call3(83, (word)"/run/systemd/propagate", 0755, 0));
+        print_result("GINUX_FIXTURE: propagate-stage-mkdir=",
+                     call3(83, (word)"/run/systemd/propagate/.os-release-stage", 0755, 0));
+        fds[1] = call3(2, (word)"/run/systemd/propagate/.os-release-stage",
+                       020200001 /* O_TMPFILE|O_WRONLY */, 0644);
+        print_result("GINUX_FIXTURE: propagate-tmpfile=", fds[1] >= 0);
+        if (fds[1] < 0) return 93;
+        print_result("GINUX_FIXTURE: propagate-tmpfile-write=",
+                     call3(1, fds[1], (word)"tmpfile", 7));
+        for (word i = 0; i < 2; ++i) {
+            char digits[8];
+            word count = 0, value = fds[i];
+            length = 0;
+            prefix = "/proc/self/fd/";
+            while (*prefix) sources[i][length++] = *prefix++;
+            do digits[count++] = '0' + value % 10; while (value /= 10);
+            while (count) sources[i][length++] = digits[--count];
+            sources[i][length] = 0;
+        }
+        print_result("GINUX_FIXTURE: propagate-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/.os-release-stage/os-release",
+                           0x400 /* AT_SYMLINK_FOLLOW */));
+        print_result("GINUX_FIXTURE: propagate-tmpfile-link=",
+                     call5(265, -100, (word)sources[1], -100,
+                           (word)"/run/systemd/propagate/.os-release-stage/tmpfile", 0x400));
+        length = 0;
+        prefix = "/run/systemd/propagate/";
+        while (*prefix) long_path[length++] = *prefix++;
+        while (length < 223) long_path[length++] = 'd';
+        long_path[length] = 0;
+        print_result("GINUX_FIXTURE: propagate-long-mkdir=", call3(83, (word)long_path, 0755, 0));
+        long_path[length++] = '/';
+        while (length < 424) long_path[length++] = 'l';
+        long_path[length] = 0;
+        print_result("GINUX_FIXTURE: propagate-long-link=",
+                     call5(265, -100, (word)sources[0], -100, (word)long_path, 0x400));
+        /* Four `..` from the propagation directory leave the instance root. */
+        print_result("GINUX_FIXTURE: propagate-dotdot-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/../../../../propagate-outside/dotdot",
+                           0x400));
+        print_result("GINUX_FIXTURE: propagate-dot-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/./dot", 0x400));
+        print_result("GINUX_FIXTURE: propagate-host-link=",
+                     call5(265, -100, (word)"/proc/self/fd/0", -100,
+                           (word)"/run/systemd/propagate/host", 0x400));
+        print_result("GINUX_FIXTURE: propagate-inner-symlink=",
+                     call3(88, (word)outside, (word)"/run/systemd/propagate/outside", 0));
+        print_result("GINUX_FIXTURE: propagate-inner-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/outside/inner", 0x400));
+        print_result("GINUX_FIXTURE: propagate-rename=",
+                     call3(82, (word)"/run/systemd/propagate", (word)"/run/systemd/propagated", 0));
+        print_result("GINUX_FIXTURE: propagate-symlink=",
+                     call3(88, (word)outside, (word)"/run/systemd/propagate", 0));
+        print_result("GINUX_FIXTURE: propagate-escape-link=",
+                     call5(265, -100, (word)sources[0], -100,
+                           (word)"/run/systemd/propagate/escaped", 0x400));
+        return 0;
+    }
     case 'N': {
         struct address { unsigned short family, port; unsigned address; char zero[8]; };
         struct iovec { void *base; word length; };

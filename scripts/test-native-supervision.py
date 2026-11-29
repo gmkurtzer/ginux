@@ -374,6 +374,54 @@ backend = "shared"'''))
               and content == b"original" and not created and allowed_linked, code,
               f"{out}locked file: {content!r} created links: {created} "
               f"allowed alias linked: {allowed_linked}")
+        # The supervisor makes systemd's propagation link itself. Neither
+        # `..` nor a symlink the workload plants on /run/systemd/propagate or
+        # below it may send that link to a host directory outside the
+        # instance root, and a descriptor of a host file (stdin here) may
+        # not get a name inside the instance.
+        propagate_outside = work / "propagate-outside"
+        propagate_outside.mkdir()
+        propagate_outside.chmod(0o1777)
+        propagate_host = work / "propagate-host"
+        propagate_host.write_bytes(b"host")
+        propagate_host.chmod(0o666)
+        (root / "run/systemd").mkdir(parents=True)
+        for directory in (root / "run", root / "run/systemd"):
+            directory.chmod(0o777)
+        (root / "propagate-outside").write_text(str(propagate_outside))
+        with propagate_host.open("rb") as stream:
+            code, out = run("+-propagate-link", configured, stdin=stream)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        escaped = sorted(path.name for path in propagate_outside.iterdir())
+        propagate_file = root / "tmp/propagate-file"
+        propagated_directory = root / "run/systemd/propagated"
+        staged = propagated_directory / ".os-release-stage/os-release"
+        tmpfile = propagated_directory / ".os-release-stage/tmpfile"
+        long_staged = propagated_directory / ("d" * 200) / ("l" * 200)
+        propagated = (propagate_file.exists() and staged.exists() and long_staged.exists()
+                      and os.path.samefile(propagate_file, staged)
+                      and os.path.samefile(propagate_file, long_staged)
+                      and staged.read_bytes() == b"propagated"
+                      and tmpfile.exists() and tmpfile.read_bytes() == b"tmpfile")
+        refused = [name for name in ("dot", "host") if (propagated_directory / name).exists()]
+        host_links = propagate_host.stat().st_nlink
+        shutil.rmtree(root / "run")
+        propagate_file.unlink(missing_ok=True)
+        (root / "propagate-outside").unlink()
+        check("propagation link stays inside the instance root", code == 0 and fixture == [
+            "GINUX_FIXTURE: propagate-create=1", "GINUX_FIXTURE: propagate-write=10",
+            "GINUX_FIXTURE: propagate-mkdir=0", "GINUX_FIXTURE: propagate-stage-mkdir=0",
+            "GINUX_FIXTURE: propagate-tmpfile=1", "GINUX_FIXTURE: propagate-tmpfile-write=7",
+            "GINUX_FIXTURE: propagate-link=0", "GINUX_FIXTURE: propagate-tmpfile-link=0",
+            "GINUX_FIXTURE: propagate-long-mkdir=0", "GINUX_FIXTURE: propagate-long-link=0",
+            "GINUX_FIXTURE: propagate-dotdot-link=-1", "GINUX_FIXTURE: propagate-dot-link=-1",
+            "GINUX_FIXTURE: propagate-host-link=-18",
+            "GINUX_FIXTURE: propagate-inner-symlink=0",
+            "GINUX_FIXTURE: propagate-inner-link=-40", "GINUX_FIXTURE: propagate-rename=0",
+            "GINUX_FIXTURE: propagate-symlink=0", "GINUX_FIXTURE: propagate-escape-link=-40"]
+              and not escaped and propagated and not refused and host_links == 1, code,
+              f"{out}outside directory: {escaped} propagated: {propagated} "
+              f"created: {refused} host file links: {host_links}")
         alias_config = work / "network-alias.toml"
         alias_config.write_text(network_config.read_text().replace(
             'backend = "shared"', '''backend = "shared"
