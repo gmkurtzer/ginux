@@ -1025,6 +1025,55 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: netlink-socket=", route);
         return 0;
     }
+    case '5': {
+        /* Metadata changes through a denied file: timestamps and xattrs. */
+        static long stamp[4] = {1000000000, 0, 1000000000, 0};
+        long denied = call3(2, (word)"/deny/file", 0 /* O_RDONLY */, 0);
+        long allowed = call3(2, (word)"/allowed", 0, 0);
+        long directory = call3(2, (word)"/deny", 0x10000 /* O_DIRECTORY */, 0);
+        if (denied < 0 || allowed < 0 || directory < 0) return 93;
+        print_result("GINUX_FIXTURE: metadata-futimens-denied=",
+                     call4(280, denied, 0, (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-denied=",
+                     call4(280, -100 /* AT_FDCWD */, (word)"/deny/file", (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-relative-denied=",
+                     call4(280, directory, (word)"file", (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-symlink-followed-denied=",
+                     call4(280, -100, (word)"/via-link", (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-empty-denied=",
+                     call4(280, denied, (word)"", (word)stamp, 0x1000 /* AT_EMPTY_PATH */));
+        print_result("GINUX_FIXTURE: metadata-fsetxattr-denied=",
+                     call5(190, denied, (word)"user.ginux", (word)"x", 1, 0));
+        print_result("GINUX_FIXTURE: metadata-fremovexattr-denied=",
+                     call3(199, denied, (word)"user.ginux", 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-allowed=",
+                     call4(280, -100, (word)"/allowed", (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-futimens-allowed=",
+                     call4(280, allowed, 0, (word)stamp, 0));
+        print_result("GINUX_FIXTURE: metadata-utimensat-empty-allowed=",
+                     call4(280, allowed, (word)"", (word)stamp, 0x1000));
+        print_result("GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=",
+                     call4(280, -100, (word)"/via-link", (word)stamp, 0x100 /* AT_SYMLINK_NOFOLLOW */));
+        /* fchmodat2(fd, "", mode, AT_EMPTY_PATH) acts on the descriptor's file. */
+        print_result("GINUX_FIXTURE: metadata-fchmodat2-empty-denied=",
+                     call4(452, denied, (word)"", 0600, 0x1000));
+        print_result("GINUX_FIXTURE: metadata-fchmodat2-empty-allowed=",
+                     call4(452, allowed, (word)"", 0600, 0x1000));
+        {
+            int pipe_fds[2] = {-1, -1};
+            print_result("GINUX_FIXTURE: metadata-empty-pipe-denied=",
+                         call3(293, (word)pipe_fds, 0, 0) < 0
+                             ? -1000 : call4(452, pipe_fds[0], (word)"", 0600, 0x1000));
+        }
+        /* AT_FDCWD with an empty path acts on the working directory. */
+        print_result("GINUX_FIXTURE: metadata-cwd-chdir-allowed=", call3(80, (word)"/allowdir", 0, 0));
+        print_result("GINUX_FIXTURE: metadata-cwd-empty-allowed=",
+                     call4(280, -100, (word)"", (word)stamp, 0x1000));
+        print_result("GINUX_FIXTURE: metadata-cwd-chdir-denied=", call3(80, (word)"/deny", 0, 0));
+        print_result("GINUX_FIXTURE: metadata-cwd-empty-denied=",
+                     call4(280, -100, (word)"", (word)stamp, 0x1000));
+        return 0;
+    }
     case 'R': {
         struct address { unsigned short family, port; unsigned address; char zero[8]; };
         static struct address allowed = {2, 0xa146, 0x0100007f, {0}};

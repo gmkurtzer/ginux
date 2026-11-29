@@ -3601,6 +3601,8 @@ fn native_descriptor_barrier_syscall(syscall: u64) -> bool {
             | 299
             | 316
             | 332
+            | 190
+            | 199
             | 435..=437
             | 439
             | 452
@@ -8490,13 +8492,22 @@ fn supervise_native(
                     registers.rsi as usize,
                     false,
                 ),
-                268 | 452 => native_write_path_denied(
+                268 => native_write_path_denied(
                     instance.config(),
                     root_descriptor,
                     host_pid,
                     registers.rdi,
                     registers.rsi as usize,
-                    syscall != 452 || registers.r10 & 0x100 == 0,
+                    true,
+                ),
+                452 => native_at_write_denied(
+                    instance.config(),
+                    root_descriptor,
+                    host_pid,
+                    registers.rdi,
+                    registers.rsi as usize,
+                    registers.r10 & 0x100 == 0,
+                    registers.r10 & 0x1000 != 0,
                 ),
                 264 | 316 => {
                     native_write_path_denied(
@@ -8516,13 +8527,14 @@ fn supervise_native(
                     )
                 }
                 265 => {
-                    native_write_path_denied(
+                    native_at_write_denied(
                         instance.config(),
                         root_descriptor,
                         host_pid,
                         registers.rdi,
                         registers.rsi as usize,
                         registers.r8 & 0x400 != 0,
+                        registers.r8 & 0x1000 != 0,
                     ) || native_write_path_denied(
                         instance.config(),
                         root_descriptor,
@@ -8539,6 +8551,24 @@ fn supervise_native(
                     registers.rsi,
                     registers.rdx as usize,
                     false,
+                ),
+                // fsetxattr and fremovexattr act on the descriptor's file.
+                190 | 199 => native_fd_write_denied(instance.config(), host_pid, registers.rdi),
+                // utimensat: a NULL path is futimens on the descriptor, an
+                // empty path with AT_EMPTY_PATH acts on the descriptor, and
+                // otherwise the path is judged, not following a final
+                // symlink under AT_SYMLINK_NOFOLLOW.
+                280 if registers.rsi == 0 => {
+                    native_fd_write_denied(instance.config(), host_pid, registers.rdi)
+                }
+                280 => native_at_write_denied(
+                    instance.config(),
+                    root_descriptor,
+                    host_pid,
+                    registers.rdi,
+                    registers.rsi as usize,
+                    registers.r10 & 0x100 == 0,
+                    registers.r10 & 0x1000 != 0,
                 ),
                 _ => false,
             };
@@ -13677,6 +13707,67 @@ fn native_write_path_denied(
         write_all(&path[..length]);
         write_all(b" resolved=");
         write_all(&resolved[..resolved_len]);
+        write_all(b"\n");
+    }
+    denied
+}
+
+/// A write through `dirfd` and the path at `address`. With AT_EMPTY_PATH and
+/// an empty path the call acts on the file `dirfd` itself names, so that
+/// file's instance path is judged (native_fd_write_denied).
+#[allow(clippy::too_many_arguments)]
+fn native_at_write_denied(
+    config: &InstanceConfig,
+    root_descriptor: usize,
+    host_pid: usize,
+    dirfd: u64,
+    address: usize,
+    follow_final: bool,
+    empty_path: bool,
+) -> bool {
+    if config.filesystem_write_deny.as_slice().is_empty() {
+        return false;
+    }
+    if empty_path && tracee_string_equals(host_pid, address, b"") {
+        return native_fd_write_denied(config, host_pid, dirfd);
+    }
+    native_write_path_denied(
+        config,
+        root_descriptor,
+        host_pid,
+        dirfd,
+        address,
+        follow_final,
+    )
+}
+
+/// A write to the file `dirfd` names (fsetxattr, fremovexattr, futimens, or
+/// an AT_EMPTY_PATH call): the cwd for AT_FDCWD, otherwise the descriptor's
+/// instance path, with an unlinked file judged by its last path. A
+/// descriptor with no instance path (a pipe, a socket, the console, a file
+/// outside the root) is denied. Returns at once when the deny list is empty.
+#[inline(never)]
+fn native_fd_write_denied(config: &InstanceConfig, host_pid: usize, dirfd: u64) -> bool {
+    if config.filesystem_write_deny.as_slice().is_empty() {
+        return false;
+    }
+    let mut target = [0u8; 4096];
+    let length = if dirfd as u32 == (-100i32) as u32 {
+        native_proc_link_instance_target(host_pid, b"/cwd", &mut target)
+    } else {
+        native_fd_instance_target(host_pid, dirfd as u32 as usize, &mut target)
+    };
+    let Some(length) = length else {
+        return true;
+    };
+    let target = &target[..length];
+    let target = target.strip_suffix(b" (deleted)").unwrap_or(target);
+    let denied = config.filesystem_write_denied(target);
+    if denied {
+        write_all(b"GINUX_POLICY_PATH: requested=fd:");
+        write_u64(u64::from(dirfd as u32));
+        write_all(b" resolved=");
+        write_all(target);
         write_all(b"\n");
     }
     denied
