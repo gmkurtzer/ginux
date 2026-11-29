@@ -18,7 +18,7 @@ schema=1
 duration_seconds=2
 repetitions=2
 vcpus=1,2
-workloads=cpu,threads
+workloads=cpu,memory,threads,mutex
 audit_enabled=0
 capture_audit=0
 supervisor_cpu=shared
@@ -56,7 +56,12 @@ results() {
     destination=$1
     factor=$2
     printf 'side\tworkload\tvcpus\tthreads\trepetition\tdirection\tunit\tvalue\n' >"$destination"
-    for workload in cpu threads; do
+    for workload in cpu memory threads mutex; do
+        case "$workload" in
+            memory) direction=higher; unit=MiB/s ;;
+            mutex) direction=lower; unit=s/event ;;
+            *) direction=higher; unit=events/s ;;
+        esac
         for specification in 1:1 2:1 2:2; do
             vcpus=${specification%%:*}
             threads=${specification#*:}
@@ -64,10 +69,10 @@ results() {
             while test "$repetition" -le 2; do
                 native=$((1000 + repetition * 10 + vcpus + threads))
                 ginux=$(awk -v native="$native" -v factor="$factor" 'BEGIN { printf "%.3f", native * factor }')
-                printf 'native\t%s\t%s\t%s\t%s\thigher\tevents/s\t%s\n' \
-                    "$workload" "$vcpus" "$threads" "$repetition" "$native" >>"$destination"
-                printf 'ginux\t%s\t%s\t%s\t%s\thigher\tevents/s\t%s\n' \
-                    "$workload" "$vcpus" "$threads" "$repetition" "$ginux" >>"$destination"
+                printf 'native\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                    "$workload" "$vcpus" "$threads" "$repetition" "$direction" "$unit" "$native" >>"$destination"
+                printf 'ginux\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                    "$workload" "$vcpus" "$threads" "$repetition" "$direction" "$unit" "$ginux" >>"$destination"
                 repetition=$((repetition + 1))
             done
         done
@@ -92,10 +97,25 @@ grep -Fq '### Paranoid' "$test_dir/report.md"
 grep -Fq '| threads | 2 | 2 |' "$test_dir/report.md"
 grep -Fq '0.9800x' "$test_dir/report.md"
 grep -Fq '0.4000x' "$test_dir/report.md"
+grep -Eq '^\| mutex \| 1 \| 1 \| .* s/event .* 2\.5000x \|' "$test_dir/report.md"
 grep -Fq '| 2/2 |' "$test_dir/report.md"
 grep -Fq '<svg ' "$test_dir/performance.svg"
 grep -Fq 'selective' "$test_dir/performance.svg"
 grep -Fq 'paranoid' "$test_dir/performance.svg"
+
+reject_cpu_metric() {
+    awk -F '\t' -v OFS='\t' -v column="$1" -v value="$2" \
+        'NR == 3 { $column = value } { print }' "$test_dir/results.tsv" >"$test_dir/invalid.tsv"
+    if ./scripts/validate-gate15-results.sh "$test_dir/invalid.tsv" \
+        "$test_dir/selective/metadata.txt" "$test_dir/paranoid/metadata.txt" \
+        "$config" >/dev/null 2>"$test_dir/error"; then
+        printf 'invalid CPU metric unexpectedly passed: %s\n' "$2" >&2
+        exit 1
+    fi
+    grep -Fq "line 3 (cpu): expected higher events/s, got $3" "$test_dir/error"
+}
+reject_cpu_metric 7 lower 'lower events/s'
+reject_cpu_metric 8 s/event 'higher s/event'
 
 cp "$test_dir/results.tsv" "$test_dir/missing.tsv"
 sed -n '1,$p' "$test_dir/missing.tsv" | sed '$d' >"$test_dir/missing.tmp"
