@@ -63,11 +63,29 @@ else
 fi
 rm -f "$ROCKY_SERIAL_LOG"
 
-host_progress "starting x86-64 QEMU (TCG, $vcpus vCPUs, $memory_mib MiB)"
+accel=${ROCKY_QEMU_ACCEL:-tcg}
+case "$accel" in
+    tcg)
+        accel_arg=tcg,thread=multi
+        cpu_arg=max
+        accel_label=TCG
+        ;;
+    kvm)
+        accel_arg=kvm
+        cpu_arg=host
+        accel_label=KVM
+        ;;
+    *)
+        printf 'ROCKY_QEMU_ACCEL must be tcg or kvm\n' >&2
+        exit 2
+        ;;
+esac
+
+host_progress "starting x86-64 QEMU ($accel_label, $vcpus vCPUs, $memory_mib MiB)"
 qemu-system-x86_64 \
     -machine q35 \
-    -accel tcg,thread=multi \
-    -cpu max \
+    -accel "$accel_arg" \
+    -cpu "$cpu_arg" \
     -smp "$vcpus" \
     -m "${memory_mib}M" \
     -display none \
