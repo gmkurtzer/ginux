@@ -1908,6 +1908,28 @@ mod tests {
     }
 
     #[test]
+    fn signal_action_rejects_zero_and_out_of_range_admits_max() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        assert_eq!(
+            table.set_signal_action(init, 0, SignalAction::Ignore),
+            Err(ProcessError::InvalidSignal)
+        );
+        assert_eq!(
+            table.set_signal_action(init, 65, SignalAction::Ignore),
+            Err(ProcessError::InvalidSignal)
+        );
+        assert_eq!(
+            table.set_signal_action(init, 64, SignalAction::Ignore),
+            Ok(())
+        );
+        assert_eq!(
+            table.set_signal_action(init, 9, SignalAction::Ignore),
+            Err(ProcessError::InvalidSignal)
+        );
+    }
+
+    #[test]
     fn parent_establishes_child_job_control_group() {
         let mut table: ProcessTable<8> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
