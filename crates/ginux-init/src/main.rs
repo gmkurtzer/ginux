@@ -8710,8 +8710,13 @@ fn supervise_native(
                     registers.rdx as usize,
                     false,
                 ),
-                // fsetxattr and fremovexattr act on the descriptor's file.
-                190 | 199 => native_fd_write_denied(instance.config(), host_pid, registers.rdi),
+                // fsetxattr, fremovexattr, ftruncate and fallocate act on the
+                // descriptor's file. An O_RDONLY open passes the open-time
+                // write judgment, so the descriptor's target is judged here,
+                // exactly as for the metadata calls below.
+                190 | 199 | 77 | 285 => {
+                    native_fd_write_denied(instance.config(), host_pid, registers.rdi)
+                }
                 // utimensat: a NULL path is futimens on the descriptor, an
                 // empty path with AT_EMPTY_PATH acts on the descriptor, and
                 // otherwise the path is judged, not following a final

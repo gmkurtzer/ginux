@@ -1312,10 +1312,38 @@ long native_fixture_main(const word *stack)
                      call5(190, denied, (word)"user.ginux", (word)"x", 1, 0));
         print_result("GINUX_FIXTURE: metadata-fremovexattr-denied=",
                      call3(199, denied, (word)"user.ginux", 0));
+        /* ftruncate and fallocate mutate the file through the descriptor.
+         * On this O_RDONLY descriptor the kernel itself would fail them
+         * (EINVAL / EBADF, FMODE_WRITE required); the supervisor write-deny
+         * judgment must win first and return EPERM, exactly as futimens and
+         * fsetxattr do on the same descriptor above. A write-open descriptor
+         * to a denied path cannot be obtained inside the guest (open-time
+         * judgment denies it); an inherited or pre-policy write descriptor
+         * is the real-world bypass this guard closes. */
+        print_result("GINUX_FIXTURE: metadata-ftruncate-denied=",
+                     call3(77, denied, 0, 0));
+        print_result("GINUX_FIXTURE: metadata-fallocate-denied=",
+                     call4(285, denied, 0, 0, 4096));
         print_result("GINUX_FIXTURE: metadata-utimensat-allowed=",
                      call4(280, -100, (word)"/allowed", (word)stamp, 0));
         print_result("GINUX_FIXTURE: metadata-futimens-allowed=",
                      call4(280, allowed, 0, (word)stamp, 0));
+        {
+            /* ftruncate/fallocate need a write-open descriptor; /allowed is
+             * outside the deny list so the open-time judgment admits it. */
+            long writable = call3(2, (word)"/allowed", 1 /* O_WRONLY */, 0);
+            print_result("GINUX_FIXTURE: metadata-ftruncate-allowed=",
+                         call3(77, writable, 1, 0));
+            print_result("GINUX_FIXTURE: metadata-fallocate-allowed=",
+                         call4(285, writable, 0, 0, 4096));
+        }
+        /* Same syscalls on the O_RDONLY *allowed* descriptor: no policy deny,
+         * so the kernel FMODE_WRITE check shows through (EINVAL / EBADF).
+         * This proves the -1 on the denied descriptor above is the policy. */
+        print_result("GINUX_FIXTURE: metadata-ftruncate-readonly-allowed=",
+                     call3(77, allowed, 1, 0));
+        print_result("GINUX_FIXTURE: metadata-fallocate-readonly-allowed=",
+                     call4(285, allowed, 0, 0, 4096));
         print_result("GINUX_FIXTURE: metadata-utimensat-empty-allowed=",
                      call4(280, allowed, (word)"", (word)stamp, 0x1000));
         print_result("GINUX_FIXTURE: metadata-utimensat-symlink-itself-allowed=",
