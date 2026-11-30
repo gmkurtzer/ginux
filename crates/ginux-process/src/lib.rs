@@ -1882,6 +1882,32 @@ mod tests {
     }
 
     #[test]
+    fn setpgid_group_exists_requires_occupied_same_session_member() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let shell = table.fork(init).unwrap();
+        let job = table.fork(shell).unwrap();
+        // A group id from another session must not be joinable, even if occupied.
+        let outsider = table.fork(init).unwrap();
+        let other_session = table.create_session(outsider).unwrap();
+        assert_ne!(other_session, shell.pid);
+        assert_eq!(
+            table.set_process_group_for(shell, job.pid, other_session),
+            Err(ProcessError::PermissionDenied)
+        );
+        // An unoccupied pid is never a valid group, regardless of session.
+        assert_eq!(
+            table.set_process_group_for(shell, job.pid, 999),
+            Err(ProcessError::PermissionDenied)
+        );
+        // Own-pid group remains valid (control).
+        assert_eq!(
+            table.set_process_group_for(shell, job.pid, job.pid),
+            Ok(job)
+        );
+    }
+
+    #[test]
     fn parent_establishes_child_job_control_group() {
         let mut table: ProcessTable<8> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
