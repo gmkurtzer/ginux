@@ -812,6 +812,43 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                                   "GINUX_FIXTURE: readlink-pipe-not-console=1",
                                   "GINUX_FIXTURE: child-std-streams=7"], code, out)
 
+        # The workload runs as host uid and gid 65534. Through fstat,
+        # newfstatat of the descriptor with AT_EMPTY_PATH, stat, lstat (as
+        # glibc's newfstatat with AT_SYMLINK_NOFOLLOW), newfstatat and statx
+        # (git compares lstat's owner with geteuid) a file of that host
+        # identity reads as the virtual identity, [access] uid = 1000 and
+        # gid = 1000 or root without it; any other owner reads as 65534, uid
+        # and gid separately, so root's /scenario and a file of another user
+        # never read as the workload's own. A statx with a NULL buffer does
+        # not disturb the next fstat.
+        identity_config = work / "identity.toml"
+        identity_config.write_text(configured.read_text() + "\n[access]\nuid = 1000\ngid = 1000\n")
+        (root / "other-owned").write_text("other\n")
+        os.chown(root / "other-owned", 4242, 4243)
+        (root / "mixed-uid").write_text("mixed\n")
+        os.chown(root / "mixed-uid", 65534, 4243)
+        (root / "mixed-gid").write_text("mixed\n")
+        os.chown(root / "mixed-gid", 4242, 65534)
+        methods = ("fstat", "fstatat-empty", "stat", "lstat", "fstatat", "statx")
+        for name, instance, virtual_uid, virtual_gid in (
+                ("[access] 1000:1000", identity_config, 1000, 1000),
+                ("root without [access]", configured, 0, 0)):
+            code, out = run("@", instance, configured_launch=True)
+            fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+            owners = (("own", virtual_uid, virtual_gid), ("root", 65534, 65534),
+                      ("other", 65534, 65534), ("mixed-uid", virtual_uid, 65534),
+                      ("mixed-gid", 65534, virtual_gid))
+            check(f"stat-family owners follow the virtual identity ({name})", code == 0
+                  and fixture == [f"GINUX_FIXTURE: process-geteuid={virtual_uid}:{virtual_gid}"]
+                  + [f"GINUX_FIXTURE: {file}-{method}={uid}:{gid}"
+                     for file, uid, gid in owners for method in methods]
+                  + ["GINUX_FIXTURE: statx-null-buffer=-14",
+                     f"GINUX_FIXTURE: own-fstat-after-null-statx={virtual_uid}:{virtual_gid}",
+                     "GINUX_FIXTURE: own-mode-after-null-statx=32768"]
+                  and (root / "tmp/owner-probe").stat().st_uid == 65534, code, out)
+        for name in ("other-owned", "mixed-uid", "mixed-gid"):
+            os.unlink(root / name)
+
         # The protected null (240) and console (241) descriptors survive every
         # call that would close, replace or mark them close-on-exec, with
         # descriptor arguments read as 32 bits; a duplicate onto them fails

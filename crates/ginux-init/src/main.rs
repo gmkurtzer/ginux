@@ -3446,7 +3446,11 @@ struct NativeSupervisorTask {
     pending_recvmsg_count: u32,
     scm_rights_cleanup: NativeScmRightsCleanup,
     pending_peercred: usize,
+    // The result buffer of an admitted stat-family call whose owner is
+    // translated at its exit (see native_rewrite_owner): a struct statx when
+    // pending_statx, otherwise a struct stat.
     pending_stat: usize,
+    pending_statx: bool,
     close_range_first: i64,
     close_range_last: i64,
     close_range_split: NativeCloseRangeSplit,
@@ -5995,6 +5999,14 @@ fn supervise_native(
     } else {
         Credentials::unprivileged(1000, 1000)
     };
+    // The host identity the tracee runs as, chosen by the same decision
+    // native_tracee applied before exec. A metadata result owned by it is
+    // the workload's own file and reads as owned by its virtual identity.
+    let tracee_host_identity = managed_host_identity();
+    let tracee_host_owner = (
+        tracee_host_identity.uid as u32,
+        tracee_host_identity.gid as u32,
+    );
     let root_virtual = processes
         .create_init(virtual_credentials)
         .unwrap_or_else(|_| native_fail(instance, pid, b"native virtual init failed"));
@@ -6087,6 +6099,7 @@ fn supervise_native(
         scm_rights_cleanup: EMPTY_SCM_RIGHTS_CLEANUP,
         pending_peercred: 0,
         pending_stat: 0,
+        pending_statx: false,
         close_range_first: -1,
         close_range_last: -1,
         close_range_split: NativeCloseRangeSplit::IDLE,
@@ -6441,6 +6454,7 @@ fn supervise_native(
                 scm_rights_cleanup: EMPTY_SCM_RIGHTS_CLEANUP,
                 pending_peercred: 0,
                 pending_stat: 0,
+                pending_statx: false,
                 close_range_first: -1,
                 close_range_last: -1,
                 close_range_split: NativeCloseRangeSplit::IDLE,
@@ -7697,16 +7711,18 @@ fn supervise_native(
                     let view = processes.view(task.virtual_id).unwrap_or_else(|_| {
                         native_fail(instance, pid, b"native stat identity failed")
                     });
-                    if !native_rewrite_stat_identity(
+                    if !native_rewrite_owner(
                         host_pid,
                         task.pending_stat,
-                        view.credentials.uid,
-                        view.credentials.gid,
+                        task.pending_statx,
+                        tracee_host_owner,
+                        (view.credentials.uid, view.credentials.gid),
                     ) {
                         native_fail(instance, pid, b"native stat identity translation failed");
                     }
                 }
                 task.pending_stat = 0;
+                task.pending_statx = false;
             }
             if task.syscall == 41 && registers.rax as i64 >= 0 && task.pending_socket_type != 0 {
                 native_socket_allocate(
@@ -11719,8 +11735,20 @@ fn supervise_native(
                 if mode == 3 && syscall == 55 && registers.rsi == 1 && registers.rdx == 17 {
                     task.pending_peercred = registers.r10 as usize;
                 }
-                if mode == 3 && syscall == 5 {
-                    task.pending_stat = registers.rsi as usize;
+                if mode == 3 {
+                    // stat, fstat, lstat, newfstatat and statx report the
+                    // owner as getuid and getgid do (native_rewrite_owner).
+                    // lstat (6) is not in catalog 2 and is denied before
+                    // this arm; glibc's lstat is newfstatat.
+                    // Every arm sets the buffer kind: a statx with a NULL
+                    // buffer arms nothing and must not leave its kind behind.
+                    task.pending_statx = syscall == 332;
+                    match syscall {
+                        4..=6 => task.pending_stat = registers.rsi as usize,
+                        262 => task.pending_stat = registers.rdx as usize,
+                        332 => task.pending_stat = registers.r8 as usize,
+                        _ => {}
+                    }
                 }
                 if mode == 3 && syscall == ginux_core::SYS_PIDFD_OPEN {
                     let selected = registers.rdi as u32;
@@ -14305,12 +14333,65 @@ fn read_tracee_bytes(pid: usize, address: usize, output: &mut [u8]) -> bool {
     true
 }
 
-fn native_rewrite_stat_identity(tracee_pid: usize, address: usize, uid: u32, gid: u32) -> bool {
-    // x86-64 struct stat stores st_uid and st_gid at byte offsets 28 and 32.
+/// The identity a stat-family result reports for an owner that is neither the
+/// tracee's host identity nor given a virtual identity: Linux's default
+/// overflowuid and overflowgid, the id the kernel shows for an unmapped id.
+/// Ginux has no per-file virtual owner record (the emulated chown, fchown,
+/// lchown and fchownat change nothing) and no id map, so every other host
+/// owner, root's image files included, reads as this id. A workload whose
+/// virtual uid or gid is this value cannot tell its own files from them.
+const NATIVE_OVERFLOW_ID: u32 = 65534;
+
+/// Translate the owner in a successful stat-family result, for uid and gid
+/// independently: the tracee's host uid (gid) reads as its virtual uid (gid),
+/// as getuid and getgid report them, so a program that compares a file's
+/// owner with geteuid (git's safe.directory check) finds its own files its
+/// own; any other owner reads as NATIVE_OVERFLOW_ID, never as a host id.
+///
+/// x86-64 struct stat stores st_uid and st_gid (32 bits each) at byte offsets
+/// 28 and 32. struct statx stores stx_uid and stx_gid at 20 and 24, valid
+/// only where its stx_mask (offset 0) has STATX_UID and STATX_GID; a field
+/// outside the mask is not an owner and stays as the kernel left it.
+/// Returns false when the buffer cannot be read or written.
+fn native_rewrite_owner(
+    tracee_pid: usize,
+    address: usize,
+    statx: bool,
+    host: (u32, u32),
+    virtual_owner: (u32, u32),
+) -> bool {
+    const STATX_UID: u32 = 0x8;
+    const STATX_GID: u32 = 0x10;
+    let (offset, mask) = if statx {
+        let Some(mask) = read_tracee_u32(tracee_pid, address) else {
+            return false;
+        };
+        (20, mask)
+    } else {
+        (28, STATX_UID | STATX_GID)
+    };
     let mut identity = [0u8; 8];
-    identity[..4].copy_from_slice(&uid.to_ne_bytes());
-    identity[4..].copy_from_slice(&gid.to_ne_bytes());
-    write_tracee_bytes(tracee_pid, address.saturating_add(28), &identity)
+    if !read_tracee_bytes(tracee_pid, address.saturating_add(offset), &mut identity) {
+        return false;
+    }
+    let uid = u32::from_ne_bytes([identity[0], identity[1], identity[2], identity[3]]);
+    let gid = u32::from_ne_bytes([identity[4], identity[5], identity[6], identity[7]]);
+    let mapped_uid = match (mask & STATX_UID != 0, uid == host.0) {
+        (false, _) => uid,
+        (true, true) => virtual_owner.0,
+        (true, false) => NATIVE_OVERFLOW_ID,
+    };
+    let mapped_gid = match (mask & STATX_GID != 0, gid == host.1) {
+        (false, _) => gid,
+        (true, true) => virtual_owner.1,
+        (true, false) => NATIVE_OVERFLOW_ID,
+    };
+    if (mapped_uid, mapped_gid) == (uid, gid) {
+        return true;
+    }
+    identity[..4].copy_from_slice(&mapped_uid.to_ne_bytes());
+    identity[4..].copy_from_slice(&mapped_gid.to_ne_bytes());
+    write_tracee_bytes(tracee_pid, address.saturating_add(offset), &identity)
 }
 
 fn native_virtual_ucred(
