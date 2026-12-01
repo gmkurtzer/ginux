@@ -2479,6 +2479,25 @@ policy = "stop"
     }
 
     #[test]
+    fn override_root_and_balanced_profile_apply_exactly() {
+        let mut c = InstanceConfig::parse(VALID.as_bytes()).unwrap();
+        assert!(c
+            .apply_override(b"instance.root", b"\"rocky-10.2\"")
+            .is_ok());
+        assert_eq!(c.root.as_bytes(), b"rocky-10.2");
+        assert!(c.apply_override(b"instance.root", b"bare").is_err());
+        // Balanced pairs only with ptrace-native; reach it via an atomic recipe
+        let native = VALID
+            .replace("profile = \"security\"", "profile = \"balanced\"")
+            .replace("backend = \"interpreter\"", "backend = \"ptrace-native\"");
+        let mut b = InstanceConfig::parse(native.as_bytes()).unwrap();
+        assert!(b
+            .apply_override(b"execution.profile", b"\"balanced\"")
+            .is_ok());
+        assert_eq!(b.execution_profile, ExecutionProfile::Balanced);
+    }
+
+    #[test]
     fn parses_readable_multiline_pre_boot_hooks() {
         let recipe = VALID.replace(
             "[audit]",
