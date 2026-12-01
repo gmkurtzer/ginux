@@ -400,6 +400,22 @@ mod tests {
     }
 
     #[test]
+    fn subtree_control_lists_only_enabled_and_pids_max_reads() {
+        let mut cgroups: CgroupFs<4> = CgroupFs::new();
+        cgroups.create(b"/only.slice", 0).unwrap();
+        cgroups
+            .write(b"/only.slice/cgroup.subtree_control", b"+cpu\n", 0)
+            .unwrap();
+        let mut output = [0u8; 64];
+        let len = cgroups
+            .read(b"/only.slice/cgroup.subtree_control", &mut output)
+            .unwrap();
+        assert_eq!(&output[..len], b"cpu \n");
+        let len = cgroups.read(b"/only.slice/pids.max", &mut output).unwrap();
+        assert!(len > 0);
+    }
+
+    #[test]
     fn controller_files_enumerate_exactly_and_paths_cap_at_max() {
         let mut cgroups: CgroupFs<4> = CgroupFs::new();
         cgroups.create(b"/system.slice", 0).unwrap();
