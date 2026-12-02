@@ -1930,6 +1930,16 @@ mod tests {
     }
 
     #[test]
+    fn eventfd_semaphore_read_decrements_exactly_one() {
+        let mut e = EventFd::new(3, true);
+        assert_eq!(e.read(), Ok(1));
+        assert_eq!(e.read(), Ok(1));
+        assert_eq!(e.read(), Ok(1));
+        // counter must now be zero; += or /= would leave it nonzero
+        assert_eq!(e.read(), Err(ProcessError::WouldBlock));
+    }
+
+    #[test]
     fn parent_establishes_child_job_control_group() {
         let mut table: ProcessTable<8> = ProcessTable::new();
         let init = table.create_init(Credentials::root()).unwrap();
