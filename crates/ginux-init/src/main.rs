@@ -12029,10 +12029,19 @@ fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {
         return None;
     }
     let mut registers = unsafe { registers.assume_init() };
-    if !native_replay_signal_begin(task.host_pid, &mut task.replay_signal_mask) {
-        return None;
+    if task.clone_call.flags() & crate::process_hooks::CLONE_VM != 0 {
+        // A CLONE_VM child shares the parent's address space; the parent owns
+        // and unmaps the snapshot page at self.address. Replaying munmap from
+        // the child races with the parent's next clone3 on SMP/KVM. Restore
+        // only the child's caller registers and return 0.
+        task.clone_call.result = 0;
+        let _ = task.clone_call.restore(&mut registers);
+    } else {
+        if !native_replay_signal_begin(task.host_pid, &mut task.replay_signal_mask) {
+            return None;
+        }
+        task.clone_call.unmap(&mut registers, 0);
     }
-    task.clone_call.unmap(&mut registers, 0);
     if ptrace(
         PTRACE_SETREGS,
         task.host_pid,
