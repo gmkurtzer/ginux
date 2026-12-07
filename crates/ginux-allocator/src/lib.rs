@@ -18,12 +18,14 @@ const SIZE_CLASSES: [usize; 13] = [
     16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536,
 ];
 
+#[repr(align(64))]
 struct Arena {
     payload: AtomicUsize,
+    reserved_bytes: AtomicUsize,
+    _pad0: [usize; 6],
     cursor: AtomicUsize,
     live_bytes: AtomicUsize,
-    live_allocations: AtomicUsize,
-    reserved_bytes: AtomicUsize,
+    _pad1: [usize; 6],
     live: [AtomicU64; BITMAP_WORDS],
 }
 
@@ -31,10 +33,11 @@ impl Arena {
     const fn new() -> Self {
         Self {
             payload: AtomicUsize::new(0),
+            reserved_bytes: AtomicUsize::new(0),
+            _pad0: [0; 6],
             cursor: AtomicUsize::new(0),
             live_bytes: AtomicUsize::new(0),
-            live_allocations: AtomicUsize::new(0),
-            reserved_bytes: AtomicUsize::new(0),
+            _pad1: [0; 6],
             live: [const { AtomicU64::new(0) }; BITMAP_WORDS],
         }
     }
@@ -299,13 +302,27 @@ fn bounded_add(current: usize, additional: usize, limit: usize) -> Option<usize>
     (next <= limit).then_some(next)
 }
 
+fn total_live_bytes() -> usize {
+    let mut total = LIVE_BYTES.load(Ordering::Acquire);
+    for arena in &ARENAS {
+        total = total.saturating_add(arena.live_bytes.load(Ordering::Acquire));
+    }
+    total
+}
+
 fn memory_pressure_high() -> bool {
     let limit = instance_memory_limit();
-    limit != usize::MAX && LIVE_BYTES.load(Ordering::Relaxed) >= limit.saturating_mul(4) / 5
+    limit != usize::MAX && total_live_bytes() >= limit.saturating_mul(4) / 5
 }
 
 fn class_index(size: usize) -> Option<usize> {
-    SIZE_CLASSES.iter().position(|class| size <= *class)
+    if size == 0 || size > 65_536 {
+        return None;
+    }
+    if size <= 16 {
+        return Some(0);
+    }
+    Some((usize::BITS - (size - 1).leading_zeros()) as usize - 4)
 }
 
 fn thread_shard() -> usize {
@@ -400,7 +417,10 @@ fn allocate_slab(requested: usize, zero: bool) -> *mut c_void {
     let Some(class_index) = class_index(requested) else {
         return ptr::null_mut();
     };
-    let class = SIZE_CLASSES[class_index];
+    let shift = 4 + class_index;
+    let class = 1usize << shift;
+    let slots = ARENA_BYTES >> shift;
+    let words = slots.div_ceil(64);
     let preferred = thread_shard();
     for probe in 0..ARENA_SHARDS {
         let shard = shard_probe(preferred, probe);
@@ -408,24 +428,32 @@ fn allocate_slab(requested: usize, zero: bool) -> *mut c_void {
         let Some(payload) = initialize_arena(index) else {
             continue;
         };
-        let slots = ARENA_BYTES / class;
-        let start = ARENAS[index].cursor.fetch_add(1, Ordering::Relaxed) % slots;
-        for step in 0..slots {
-            let slot = (start + step) % slots;
-            let word = slot / 64;
-            let mask = 1u64 << (slot % 64);
-            if ARENAS[index].live[word].fetch_or(mask, Ordering::AcqRel) & mask == 0 {
-                let user = payload + slot * class;
-                ARENAS[index].live_bytes.fetch_add(class, Ordering::AcqRel);
-                LIVE_BYTES.fetch_add(class, Ordering::AcqRel);
-                if zero {
-                    // SAFETY: this thread owns the selected live slot.
-                    unsafe { ptr::write_bytes(user as *mut u8, 0, requested) };
+        let arena = &ARENAS[index];
+        let start_word = arena.cursor.load(Ordering::Relaxed) % words;
+        for step in 0..words {
+            let word = (start_word + step) % words;
+            let mut bits = arena.live[word].load(Ordering::Relaxed);
+            while bits != u64::MAX {
+                let bit = (!bits).trailing_zeros() as usize;
+                let slot = word * 64 + bit;
+                if slot >= slots {
+                    break;
                 }
-                ARENAS[index]
-                    .live_allocations
-                    .fetch_add(1, Ordering::Relaxed);
-                return user as *mut c_void;
+                let mask = 1u64 << bit;
+                let previous = arena.live[word].fetch_or(mask, Ordering::AcqRel);
+                if previous & mask == 0 {
+                    if step != 0 {
+                        arena.cursor.store(word, Ordering::Relaxed);
+                    }
+                    let user = payload + (slot << shift);
+                    arena.live_bytes.fetch_add(class, Ordering::Relaxed);
+                    if zero {
+                        // SAFETY: this thread owns the selected live slot.
+                        unsafe { ptr::write_bytes(user as *mut u8, 0, requested) };
+                    }
+                    return user as *mut c_void;
+                }
+                bits = previous | mask;
             }
         }
     }
@@ -542,7 +570,7 @@ fn allocate(size: usize, alignment: usize, zero: bool) -> *mut c_void {
 fn slab_slot(pointer: *mut c_void) -> Option<(usize, usize)> {
     let address = pointer as usize;
     let key = address >> DIRECTORY_SHIFT;
-    let mut position = key.wrapping_mul(0x9e37_79b9) % DIRECTORY_ENTRIES;
+    let mut position = key.wrapping_mul(0x9e37_79b9) & (DIRECTORY_ENTRIES - 1);
     for _ in 0..DIRECTORY_ENTRIES {
         let stored_key = DIRECTORY_KEYS[position].load(Ordering::Acquire);
         if stored_key == 0 {
@@ -554,16 +582,17 @@ fn slab_slot(pointer: *mut c_void) -> Option<(usize, usize)> {
                 let index = value - 1;
                 let payload = ARENAS[index].payload.load(Ordering::Acquire);
                 if address >= payload && address < payload + ARENA_BYTES {
-                    let class = SIZE_CLASSES[index / ARENA_SHARDS];
+                    let shift = 4 + (index / ARENA_SHARDS);
+                    let class = 1usize << shift;
                     let offset = address - payload;
-                    if !offset.is_multiple_of(class) {
+                    if offset & (class - 1) != 0 {
                         abort_invalid_free();
                     }
-                    return Some((index, offset / class));
+                    return Some((index, offset >> shift));
                 }
             }
         }
-        position = (position + 1) % DIRECTORY_ENTRIES;
+        position = (position + 1) & (DIRECTORY_ENTRIES - 1);
     }
     None
 }
@@ -592,26 +621,24 @@ fn deallocate(pointer: *mut c_void) {
         return;
     }
     if let Some((index, slot)) = slab_slot(pointer) {
-        let class = SIZE_CLASSES[index / ARENA_SHARDS];
+        let arena = &ARENAS[index];
+        let class = 1usize << (4 + (index / ARENA_SHARDS));
         let word = slot / 64;
         let mask = 1u64 << (slot % 64);
-        if ARENAS[index].live[word].load(Ordering::Acquire) & mask == 0 {
-            abort_invalid_free();
-        }
         if class >= page_size() && memory_pressure_high() {
+            if arena.live[word].load(Ordering::Acquire) & mask == 0 {
+                abort_invalid_free();
+            }
             // Keep the slot live until reclamation is complete so another
             // thread cannot reuse it while madvise is discarding its pages.
             // SAFETY: page-sized classes are page aligned and still live.
             unsafe { libc::madvise(pointer, class, libc::MADV_DONTNEED) };
         }
-        if ARENAS[index].live[word].fetch_and(!mask, Ordering::AcqRel) & mask == 0 {
+        if arena.live[word].fetch_and(!mask, Ordering::AcqRel) & mask == 0 {
             abort_invalid_free();
         }
-        ARENAS[index].live_bytes.fetch_sub(class, Ordering::AcqRel);
-        LIVE_BYTES.fetch_sub(class, Ordering::AcqRel);
-        ARENAS[index]
-            .live_allocations
-            .fetch_sub(1, Ordering::Relaxed);
+        arena.live_bytes.fetch_sub(class, Ordering::Relaxed);
+        arena.cursor.store(word, Ordering::Relaxed);
         return;
     }
     let (mapping, mapping_len, requested) = {
@@ -1111,7 +1138,7 @@ mod tests {
         let class_index = SIZE_CLASSES.len() - 1;
         let class = SIZE_CLASSES[class_index];
         let slots_per_arena = ARENA_BYTES / class;
-        let live_before = LIVE_BYTES.load(Ordering::Acquire);
+        let live_before = total_live_bytes();
         let mut pointers = Vec::new();
         for _ in 0..ARENA_SHARDS * slots_per_arena {
             let pointer = allocate(class, DEFAULT_ALIGNMENT, false);
@@ -1147,7 +1174,7 @@ mod tests {
                 0
             );
         }
-        assert_eq!(LIVE_BYTES.load(Ordering::Acquire), live_before);
+        assert_eq!(total_live_bytes(), live_before);
         let reused = allocate(class, DEFAULT_ALIGNMENT, false);
         assert!(!reused.is_null());
         let reserved_after_reuse: usize = (0..ARENA_SHARDS)
@@ -1159,7 +1186,7 @@ mod tests {
             .sum();
         assert_eq!(reserved_after_reuse, reserved_before_failure);
         deallocate(reused);
-        assert_eq!(LIVE_BYTES.load(Ordering::Acquire), live_before);
+        assert_eq!(total_live_bytes(), live_before);
     }
 
     #[test]
