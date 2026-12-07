@@ -5676,7 +5676,12 @@ fn native_yield_broker(
         .filter(|_| matches!(decide_systemd(24, false).action, Action::Mediate))
         .unwrap_or_else(|| exit_process(130));
     let mut budget = AuditBudget::new(AUDIT_EVENT_LIMIT);
+    let adaptive_spin = native_broker_online_cpus() > 1;
+    let mut active_burst = false;
     loop {
+        if adaptive_spin && active_burst {
+            active_burst = native_listener_wait_briefly(listener);
+        }
         let mut notification = SeccompNotification {
             id: 0,
             pid: 0,
@@ -5793,7 +5798,50 @@ fn native_yield_broker(
         if sent < 0 && sent != -ENOENT {
             exit_process(132);
         }
+        active_burst = true;
     }
+}
+
+fn native_broker_online_cpus() -> u32 {
+    const SYS_SCHED_GETAFFINITY: usize = 204;
+    let mut mask = [0u64; 16];
+    let bytes = unsafe {
+        syscall3(
+            SYS_SCHED_GETAFFINITY,
+            0,
+            core::mem::size_of_val(&mask),
+            mask.as_mut_ptr() as usize,
+        )
+    };
+    if bytes <= 0 {
+        return 1;
+    }
+    let words = ((bytes as usize) / core::mem::size_of::<u64>()).min(mask.len());
+    mask[..words].iter().map(|w| w.count_ones()).sum()
+}
+
+fn native_listener_wait_briefly(listener: usize) -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    for _ in 0..256 {
+        let mut descriptor = PollFd {
+            fd: listener as i32,
+            events: 1,
+            revents: 0,
+        };
+        let ready = unsafe { syscall3(7, &mut descriptor as *mut _ as usize, 1, 0) };
+        if ready != 0 {
+            return true;
+        }
+        for _ in 0..16 {
+            core::hint::spin_loop();
+        }
+    }
+    false
 }
 
 fn native_listener_hung_up(listener: usize) -> bool {
