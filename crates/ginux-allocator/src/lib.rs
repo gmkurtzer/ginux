@@ -49,6 +49,12 @@ static DIRECTORY_KEYS: [AtomicUsize; DIRECTORY_ENTRIES] =
     [const { AtomicUsize::new(0) }; DIRECTORY_ENTRIES];
 static DIRECTORY_VALUES: [AtomicUsize; DIRECTORY_ENTRIES] =
     [const { AtomicUsize::new(0) }; DIRECTORY_ENTRIES];
+const THREAD_SHARD_TABLE: usize = 64;
+static THREAD_SHARD_KEYS: [AtomicUsize; THREAD_SHARD_TABLE] =
+    [const { AtomicUsize::new(0) }; THREAD_SHARD_TABLE];
+static THREAD_SHARD_VALUES: [AtomicUsize; THREAD_SHARD_TABLE] =
+    [const { AtomicUsize::new(0) }; THREAD_SHARD_TABLE];
+static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -329,6 +335,34 @@ fn thread_shard() -> usize {
     // SAFETY: pthread_self returns the calling thread's opaque identity and
     // has no pointer arguments or allocation side effects.
     let identity = unsafe { libc::pthread_self() as usize };
+    let key = identity.wrapping_add(1).max(1);
+    let mut position = (identity.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS as usize - 6))
+        & (THREAD_SHARD_TABLE - 1);
+    for _ in 0..THREAD_SHARD_TABLE {
+        let stored = THREAD_SHARD_KEYS[position].load(Ordering::Acquire);
+        if stored == key {
+            let value = THREAD_SHARD_VALUES[position].load(Ordering::Acquire);
+            if value != 0 {
+                return (value - 1) & (ARENA_SHARDS - 1);
+            }
+        } else if stored == 0 {
+            if THREAD_SHARD_KEYS[position]
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let shard = NEXT_THREAD_SHARD.fetch_add(1, Ordering::Relaxed) & (ARENA_SHARDS - 1);
+                THREAD_SHARD_VALUES[position].store(shard + 1, Ordering::Release);
+                return shard;
+            }
+            if THREAD_SHARD_KEYS[position].load(Ordering::Acquire) == key {
+                let value = THREAD_SHARD_VALUES[position].load(Ordering::Acquire);
+                if value != 0 {
+                    return (value - 1) & (ARENA_SHARDS - 1);
+                }
+            }
+        }
+        position = (position + 1) & (THREAD_SHARD_TABLE - 1);
+    }
     identity.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS as usize - 3)
 }
 
