@@ -8,7 +8,7 @@ or firewall policy at install time.
 
 ## Build
 
-From a clean committed checkout on macOS or Rocky Linux:
+From a checkout on Linux or macOS:
 
 ```sh
 make rpm-source
@@ -17,23 +17,36 @@ make test-rpm-metadata
 ```
 
 `make rpm-source` creates a versioned source archive and a separate vendored
-Rust dependency archive under `build/rpm/SOURCES/`. Network access is allowed
+Rust dependency archive under `build/rpm/SOURCES/`. It packages `HEAD`, or
+the current working tree (tracked and untracked, non-ignored files) with a
+warning when there are uncommitted changes; set `GINUX_RPM_REQUIRE_CLEAN=1`
+for release builds that must come from a committed checkout. Network access is allowed
 only for this explicit preparation step and for installing declared builder
 packages. `make rpm` gives Cargo only the vendored source tree and performs
-`rpmbuild -ba` in offline mode. On macOS it uses the repository's Rocky Linux
-10 QEMU builder, runs `rpmlint` on both artifacts, and copies the results back
-to:
+`rpmbuild -ba` in offline mode. The host does not need RPM tooling; `make rpm`
+selects the first available builder:
+
+| Backend  | Used when                               | Notes                                   |
+|----------|-----------------------------------------|-----------------------------------------|
+| `native` | Rocky Linux host with `rpmbuild`        | Builds directly on the host             |
+| `docker` | Docker engine is reachable              | Rocky Linux 10 container, `--network none`, runs `rpmlint` |
+| `vm`     | Neither of the above                    | Rocky Linux 10 QEMU builder, runs `rpmlint` |
+
+Set `GINUX_RPM_BUILDER=native|docker|vm` to force one. The Docker builder image
+is defined by `packaging/rpm/Containerfile` on top of the digest-pinned Rocky
+image in `config/rocky-instance-image.env`; it is built once and reused until
+either input changes. Results are written to:
 
 ```text
 build/rpm/RPMS/x86_64/
 build/rpm/SRPMS/
 ```
 
-Inspect the result with:
+Inspect the result with (uses the Docker builder when the host has no `rpm`):
 
 ```sh
-rpm -qip build/rpm/RPMS/x86_64/ginux-*.rpm
-rpm -qpl build/rpm/RPMS/x86_64/ginux-*.rpm
+./scripts/rpm-query.sh -qip build/rpm/RPMS/x86_64/ginux-*.rpm
+./scripts/rpm-query.sh -qpl build/rpm/RPMS/x86_64/ginux-*.rpm
 ```
 
 ## Install and verify
@@ -57,6 +70,24 @@ the same path below the instance root. A recipe opts in explicitly by adding
 Its ABI, architecture decision, defensive boundary, and retained performance
 evidence are installed with the package documentation under
 `/usr/share/doc/ginux/`.
+
+## Native install without RPM
+
+On hosts without RPM tooling (for example Ubuntu), build as your user and
+install the same layout as root:
+
+```sh
+make install-build
+sudo make install
+sudo make uninstall
+```
+
+`make install` never invokes Cargo, so it fails with a hint if `make
+install-build` has not run. It preserves modified example recipes and honors
+`DESTDIR` for staged installs. It installs no tmpfiles or systemd configuration;
+the helper creates its state directories on first use. `make uninstall` keeps
+modified examples and never deletes `/var/lib/ginux`. Hosts other than Rocky
+Linux 10 are untested.
 
 ## State and lifecycle
 

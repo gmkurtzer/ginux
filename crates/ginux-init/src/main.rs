@@ -43,20 +43,20 @@ use crate::process_hooks::{
     SYS_PIPE2, SYS_READ, SYS_RSEQ, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS,
 };
 use crate::supervisor::{
-    descriptor_object_id, exit_process, install_trace_filter, line, managed_host_identity, ptrace,
-    read_tracee_word, standard_stream_refusal, stopped, syscall0, syscall1, syscall2, syscall3,
-    syscall4, syscall5, syscall6, virtual_sysinfo, wait, write_all, write_i64, write_u64, UserRegs,
-    AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EBADF, ECHILD, EINVAL, EMFILE, ENOSYS,
-    EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS, PTRACE_CONT, PTRACE_EVENT_EXEC,
-    PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG, PTRACE_GETREGS, PTRACE_KILL,
-    PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK, PTRACE_O_TRACESECCOMP,
-    PTRACE_O_TRACESYSGOOD, PTRACE_PEEKTEXT, PTRACE_POKETEXT, PTRACE_SETOPTIONS, PTRACE_SETREGS,
-    PTRACE_SYSCALL, PTRACE_SYSEMU, PTRACE_TRACEME, SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGSTOP,
-    SIGTERM, SIGTSTP, SIG_BLOCK, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_CLOSE_HOST,
-    SYS_EXECVE, SYS_EXIT_HOST, SYS_FORK, SYS_FSTAT, SYS_FSYNC, SYS_KILL, SYS_OPENAT_HOST,
-    SYS_PAUSE, SYS_PIDFD_GETFD, SYS_PIDFD_OPEN, SYS_PRCTL, SYS_PREAD64, SYS_PTRACE, SYS_PWRITE64,
-    SYS_READ_HOST, SYS_RT_SIGPROCMASK, SYS_SETGID, SYS_SETGROUPS, SYS_SETUID, SYS_SIGNALFD4,
-    SYS_WAIT4, SYS_WRITE_HOST, VIRTUAL_PID,
+    descriptor_object_id, exit_process, host_root_is_real, install_trace_filter, line,
+    managed_host_identity, ptrace, read_tracee_word, standard_stream_refusal, stopped, syscall0,
+    syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, virtual_sysinfo, wait, write_all,
+    write_i64, write_u64, UserRegs, AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EBADF,
+    ECHILD, EINVAL, EMFILE, ENOSYS, EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS,
+    PTRACE_CONT, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG,
+    PTRACE_GETREGS, PTRACE_KILL, PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK,
+    PTRACE_O_TRACESECCOMP, PTRACE_O_TRACESYSGOOD, PTRACE_PEEKTEXT, PTRACE_POKETEXT,
+    PTRACE_SETOPTIONS, PTRACE_SETREGS, PTRACE_SYSCALL, PTRACE_SYSEMU, PTRACE_TRACEME, SIGCHLD,
+    SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIG_BLOCK, SYS_CHDIR, SYS_CHROOT,
+    SYS_CLOCK_GETTIME, SYS_CLOSE_HOST, SYS_EXECVE, SYS_EXIT_HOST, SYS_FORK, SYS_FSTAT, SYS_FSYNC,
+    SYS_KILL, SYS_OPENAT_HOST, SYS_PAUSE, SYS_PIDFD_GETFD, SYS_PIDFD_OPEN, SYS_PRCTL, SYS_PREAD64,
+    SYS_PTRACE, SYS_PWRITE64, SYS_READ_HOST, SYS_RT_SIGPROCMASK, SYS_SETGID, SYS_SETGROUPS,
+    SYS_SETUID, SYS_SIGNALFD4, SYS_WAIT4, SYS_WRITE_HOST, VIRTUAL_PID,
 };
 use crate::supervisor::{fault_errno, write_tracee_bytes as write_tracee_bytes_result, EFAULT};
 use ginux_devices::{
@@ -97,6 +97,7 @@ const SYS_SCHED_SETAFFINITY_HOST: usize = 203;
 #[allow(dead_code)]
 const SYS_GETDENTS64_HOST: usize = 217;
 #[allow(dead_code)]
+const O_WRONLY_HOST: usize = 0x1;
 const O_CREATE_HOST: usize = 0x40;
 const O_TRUNC_HOST: usize = 0x200;
 const O_DIRECTORY_HOST: usize = 0x1_0000;
@@ -127,6 +128,108 @@ const EAFNOSUPPORT: i64 = 97;
 const PR_SET_PDEATHSIG: usize = 1;
 const SECCOMP_IOCTL_NOTIF_RECV: usize = 0xc050_2100;
 const SECCOMP_IOCTL_NOTIF_SEND: usize = 0xc018_2101;
+const SECCOMP_IOCTL_NOTIF_ADDFD: usize = 0x4018_2103;
+/// Install the descriptor and let it be the syscall's result in one step.
+const SECCOMP_ADDFD_FLAG_SEND: u32 = 1 << 1;
+
+/// The device tree an instance sees, independent of what its root contains.
+///
+/// Ginux owns this the way it owns `/proc`: the entries exist because the
+/// contract admits them, not because an image shipped a node, so a root
+/// prepared without privilege behaves exactly like one prepared with it.
+/// Each open is served on demand with the caller's own flags.
+///
+/// The table answers `open`, `stat`, `statx` and `access` alike. A tree
+/// that only answered `open` would be invisible to anything that merely
+/// asks whether a device exists -- systemd's
+/// `ConditionPathExists=/dev/console` is exactly that, and skips
+/// `console-getty` when the check fails.
+struct VirtualDevice {
+    /// Stored NUL-terminated: the supervisor hands this straight to
+    /// `openat`, which needs a C string. Comparisons against a caller's
+    /// path use [`virtual_device_path`].
+    path: &'static [u8],
+    /// The character device number the node conventionally carries.
+    major: u32,
+    minor: u32,
+    permissions: u32,
+    group: u32,
+}
+
+/// The group a terminal belongs to.
+const TTY_GROUP: u32 = 5;
+
+/// The device number the tree itself reports as, distinct from the one the
+/// virtual `/proc` and `/sys` report, so no node of one tree can be mistaken
+/// for a node of the other by its device and inode pair.
+const VIRTUAL_DEVICE_TREE_DEV: u32 = 2;
+
+const VIRTUAL_DEVICES: [VirtualDevice; 7] = [
+    VirtualDevice {
+        path: b"/dev/null\0",
+        major: 1,
+        minor: 3,
+        permissions: 0o666,
+        group: 0,
+    },
+    VirtualDevice {
+        path: b"/dev/zero\0",
+        major: 1,
+        minor: 5,
+        permissions: 0o666,
+        group: 0,
+    },
+    VirtualDevice {
+        path: b"/dev/full\0",
+        major: 1,
+        minor: 7,
+        permissions: 0o666,
+        group: 0,
+    },
+    VirtualDevice {
+        path: b"/dev/random\0",
+        major: 1,
+        minor: 8,
+        permissions: 0o666,
+        group: 0,
+    },
+    VirtualDevice {
+        path: b"/dev/urandom\0",
+        major: 1,
+        minor: 9,
+        permissions: 0o666,
+        group: 0,
+    },
+    // The console reports the device number Ginux has always given it,
+    // which `tests/fixtures/native-fixture.c` pins; Linux would call a
+    // console 5:1. The mode is the one systemd's `chown_terminal()`
+    // installs on a service terminal, so it finds nothing to correct.
+    VirtualDevice {
+        path: b"/dev/console\0",
+        major: 5,
+        minor: 0,
+        permissions: 0o620,
+        group: TTY_GROUP,
+    },
+    VirtualDevice {
+        path: b"/dev/tty\0",
+        major: 5,
+        minor: 0,
+        permissions: 0o666,
+        group: TTY_GROUP,
+    },
+];
+
+/// Nodes at or past this index name a terminal, described by the console
+/// this supervisor holds rather than by a host path.
+const FIRST_TERMINAL_NODE: usize = 5;
+/// The supervisor's console, which is also the instance's.
+const SUPERVISOR_CONSOLE_FD: usize = 0;
+
+/// The entry without its terminator, for comparing against a caller's path.
+fn virtual_device_path(device: &[u8]) -> &[u8] {
+    &device[..device.len() - 1]
+}
 const PROT_READ_WRITE: usize = 1 | 2;
 const MAP_SHARED_ANONYMOUS: usize = 1 | 0x20;
 const INSTANCE_NULL_FD: usize = 240;
@@ -382,7 +485,7 @@ fn kernel_views_main(config_path: *const u8) -> ! {
         name: DeviceName::new(b"none").unwrap(),
         kind: DeviceKind::Null,
         major: 0,
-        minor: 0,
+        minor: 1,
     };
     let mut devices = [placeholder; 6];
     let device_count = registry.views(7, &mut devices);
@@ -3143,6 +3246,11 @@ fn native_main(
     mode: usize,
     hook_index: Option<usize>,
 ) -> ! {
+    // Resolve whether this is host root or a user namespace's root while
+    // `/proc` is still reachable. The tracee asks again after `chroot`, where
+    // it is not, and the answer decides whether dropping privilege is a real
+    // reduction or an attempt to become an identity that is not even mapped.
+    let _ = host_root_is_real();
     let config = load_config(config_path);
     let contract = config
         .effective_contract()
@@ -3186,6 +3294,7 @@ fn native_main(
     if root_descriptor < 0 {
         instance_fail(&mut instance, b"native root open failed");
     }
+    native_materialize_device_tree(root_descriptor as usize, instance.config());
     let child = unsafe { syscall0(SYS_FORK) };
     if child < 0 {
         instance_fail(&mut instance, b"native tracee fork failed");
@@ -3291,6 +3400,10 @@ fn native_tracee(
             native_tracee_setup_fail(125);
         }
     }
+    // After chroot, which needs CAP_SYS_CHROOT, and after any uid change.
+    if !native_drop_capabilities() {
+        native_tracee_setup_fail(129);
+    }
     if unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
         native_tracee_setup_fail(126);
     }
@@ -3301,7 +3414,11 @@ fn native_tracee(
         native_tracee_setup_fail(127);
     }
     let filter_result = install_trace_filter(direct_yield);
-    if (direct_yield && filter_result != 0) || (!direct_yield && filter_result != 3) {
+    // Every dispatch mode now installs a listener, so the filter always
+    // answers with its descriptor, which lands at 3 above the standard
+    // streams.
+    let _ = direct_yield;
+    if filter_result != 3 {
         native_tracee_setup_fail(128);
     }
     let bash_argv = [
@@ -3381,6 +3498,65 @@ fn copy_c_string(source: &[u8], destination: &mut [u8]) {
     }
     destination[..source.len()].copy_from_slice(source);
     destination[source.len()] = 0;
+}
+
+/// Shed every capability the task holds.
+///
+/// Dropping to an unprivileged uid clears capabilities as a side effect, so
+/// a host-root launch ends with none. A namespaced root has no uid to drop
+/// to, and would otherwise keep the full namespaced set: `CapEff` of
+/// `000001ffffffffff` against `0000000000000000` for the same workload. The
+/// difference is not theoretical -- `console-getty` asks for `TTYVHangup`,
+/// which needs `CAP_SYS_TTY_CONFIG`; where that harmlessly fails for an
+/// unprivileged instance it succeeds for a namespaced-root one and hangs up
+/// the console out from under `agetty`.
+///
+/// The bounding set goes first, while `CAP_SETPCAP` is still held.
+fn native_drop_capabilities() -> bool {
+    const SYS_CAPSET: usize = 126;
+    const PR_CAPBSET_DROP: usize = 24;
+    const CAP_LAST_CAP: usize = 40;
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    for capability in 0..=CAP_LAST_CAP {
+        // A capability already absent reports EINVAL or EPERM; only the
+        // final state matters, which capset below makes authoritative.
+        let _ = unsafe { syscall5(SYS_PRCTL, PR_CAPBSET_DROP, capability, 0, 0, 0) };
+    }
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [
+        CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+        CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    let cleared = unsafe {
+        syscall2(
+            SYS_CAPSET,
+            &header as *const _ as usize,
+            data.as_ptr() as usize,
+        )
+    };
+    cleared >= 0
 }
 
 fn native_tracee_setup_fail(code: usize) -> ! {
@@ -5443,6 +5619,15 @@ struct SeccompNotificationResponse {
     flags: u32,
 }
 
+#[repr(C)]
+struct SeccompNotificationAddFd {
+    id: u64,
+    flags: u32,
+    srcfd: u32,
+    newfd: u32,
+    newfd_flags: u32,
+}
+
 struct BrokerPidMap {
     audit_lock: AtomicU32,
     foreground_group: AtomicU32,
@@ -5646,6 +5831,533 @@ fn native_console_control_broker(pid_map: &'static BrokerPidMap, root_descriptor
         } else if command == b'S' {
             let _ = pid_map.signal_foreground(SIGTSTP);
         }
+    }
+}
+
+/// Whether an open of `/proc/self/fd/N` is a re-open of this instance's
+/// console.
+///
+/// A descriptor the tree supplied points at the host object behind the
+/// device, so the kernel's `/proc/self/fd` symlink names a host path --
+/// `/dev/pts/N` for the console -- which does not exist inside the instance
+/// root. systemd re-opens its console exactly this way (`fd_reopen`, used by
+/// `acquire_terminal`), so without this the re-open fails with `ENOENT` and
+/// `console-getty` never starts.
+///
+/// The descriptor is compared by identity, not by name: a device and inode
+/// match against the console the supervisor holds is proof it is the same
+/// object, where matching on the symlink text would not be.
+fn native_console_reopen(host_pid: usize, path: u64) -> bool {
+    const SYS_NEWFSTATAT: usize = 262;
+    const AT_EMPTY_PATH: usize = 0x1000;
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    // Read incrementally: the string may sit near the end of a mapping, and
+    // a fixed-size read would fault on the bytes past it.
+    let mut requested = [0u8; 64];
+    let mut filled = 0usize;
+    while filled < requested.len() {
+        let mut word = [0u8; 8];
+        if !read_tracee_bytes(host_pid, path as usize + filled, &mut word) {
+            break;
+        }
+        requested[filled..filled + 8].copy_from_slice(&word);
+        filled += 8;
+        if word.contains(&0) {
+            break;
+        }
+    }
+    if filled == 0 {
+        return false;
+    }
+    if !requested.starts_with(PREFIX) {
+        return false;
+    }
+    let mut descriptor = 0u64;
+    let mut digits = 0usize;
+    for byte in &requested[PREFIX.len()..] {
+        if *byte == 0 {
+            break;
+        }
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        descriptor = descriptor.saturating_mul(10) + u64::from(*byte - b'0');
+        digits += 1;
+    }
+    if digits == 0 || digits > 10 {
+        return false;
+    }
+    // "/proc/<host pid>/fd/<descriptor>", resolved from the supervisor so it
+    // names the task's descriptor rather than the supervisor's own.
+    let mut resolved = [0u8; 64];
+    let mut length = 0usize;
+    let mut append = |bytes: &[u8], length: &mut usize| {
+        for byte in bytes {
+            if *length < resolved.len() - 1 {
+                resolved[*length] = *byte;
+                *length += 1;
+            }
+        }
+    };
+    let mut number = [0u8; 20];
+    let render = |value: u64, buffer: &mut [u8; 20]| -> usize {
+        if value == 0 {
+            buffer[0] = b'0';
+            return 1;
+        }
+        let mut digits = [0u8; 20];
+        let mut count = 0usize;
+        let mut left = value;
+        while left > 0 {
+            digits[count] = b'0' + (left % 10) as u8;
+            left /= 10;
+            count += 1;
+        }
+        for index in 0..count {
+            buffer[index] = digits[count - 1 - index];
+        }
+        count
+    };
+    append(b"/proc/", &mut length);
+    let written = render(host_pid as u64, &mut number);
+    append(&number[..written], &mut length);
+    append(b"/fd/", &mut length);
+    let written = render(descriptor, &mut number);
+    append(&number[..written], &mut length);
+    resolved[length] = 0;
+
+    let mut target = [0u8; 144];
+    if unsafe {
+        syscall4(
+            SYS_NEWFSTATAT,
+            AT_FDCWD,
+            resolved.as_ptr() as usize,
+            target.as_mut_ptr() as usize,
+            0,
+        )
+    } < 0
+    {
+        return false;
+    }
+    static EMPTY: &[u8] = b"\0";
+    let mut console = [0u8; 144];
+    if unsafe {
+        syscall4(
+            SYS_NEWFSTATAT,
+            SUPERVISOR_CONSOLE_FD,
+            EMPTY.as_ptr() as usize,
+            console.as_mut_ptr() as usize,
+            AT_EMPTY_PATH,
+        )
+    } < 0
+    {
+        return false;
+    }
+    // st_dev occupies the first eight bytes and st_ino the next eight.
+    target[..16] == console[..16]
+}
+
+/// Whether `fd` names the instance console.
+///
+/// The descriptor set is the authority: a console descriptor is served from
+/// Ginux's device tree and refers to the host pseudo-terminal, so resolving
+/// it through `/proc` yields a host path rather than `/dev/console`. The
+/// path is still consulted for a console that does have an instance node,
+/// which is how the bootstrap descriptors are recognised.
+fn native_console_descriptor(
+    console_fds: &[u64; NATIVE_PROC_FD_LIMIT / 64],
+    host_pid: usize,
+    fd: usize,
+) -> bool {
+    if native_fd_contains(console_fds, fd) {
+        return true;
+    }
+    let mut target = [0u8; 64];
+    native_fd_instance_target(host_pid, fd, &mut target)
+        .is_some_and(|length| &target[..length] == b"/dev/console")
+}
+
+/// Give the instance root the names of the device tree its contract
+/// describes.
+///
+/// The tree answers `open`, `stat` and `access` itself, but the *name*
+/// still has to exist on disk: the calls Ginux does not mediate --
+/// `inotify_add_watch`, reading the directory -- resolve it through the
+/// filesystem. systemd watches `/dev/console` that way before it acquires
+/// a terminal, and without the name no getty starts.
+///
+/// The names are rebuilt from the contract on every start, not written
+/// once when the root is created. A contract that gains or loses a device
+/// is reflected without rebuilding the root, and the names on disk cannot
+/// drift from the nodes the supervisor will actually serve. Only names in
+/// the table are touched; whatever else the image put in `/dev` is left
+/// alone.
+///
+/// A real node is created where the host permits it. `mknod` is refused
+/// even to a user namespace's root, because a device node is a global
+/// resource, so an empty placeholder carries the name instead. Either way
+/// the object here is never read: every call that reaches it is answered
+/// from [`VIRTUAL_DEVICES`].
+fn native_materialize_device_tree(root_descriptor: usize, config: &InstanceConfig) {
+    const SYS_MKNODAT: usize = 259;
+    const S_IFCHR: usize = 0o020_000;
+    let privileged = crate::supervisor::host_root_is_real();
+    for (index, device) in VIRTUAL_DEVICES.iter().enumerate() {
+        // The table stores an absolute path; the root descriptor wants it
+        // relative to itself.
+        let relative = &device.path[1..];
+        let _ = unsafe {
+            syscall3(
+                ginux_core::SYS_UNLINKAT as usize,
+                root_descriptor,
+                relative.as_ptr() as usize,
+                0,
+            )
+        };
+        if !virtual_device_admitted(config, index) {
+            continue;
+        }
+        let permissions = device.permissions as usize;
+        let created = if privileged {
+            unsafe {
+                syscall4(
+                    SYS_MKNODAT,
+                    root_descriptor,
+                    relative.as_ptr() as usize,
+                    S_IFCHR | permissions,
+                    virtual_device_number(device.major, device.minor) as usize,
+                )
+            }
+        } else {
+            let opened = unsafe {
+                syscall4(
+                    SYS_OPENAT_HOST,
+                    root_descriptor,
+                    relative.as_ptr() as usize,
+                    O_CREATE_HOST | O_WRONLY_HOST,
+                    permissions,
+                )
+            };
+            if opened >= 0 {
+                let _ = unsafe { syscall1(SYS_CLOSE_HOST, opened as usize) };
+            }
+            opened
+        };
+        if created < 0 {
+            write_all(b"GINUX_NATIVE_DEVICE: name=");
+            write_all(virtual_device_path(device.path));
+            write_all(b" materialize=failed\n");
+        }
+    }
+}
+
+/// Which node of the tree this instance's contract admits at `index`.
+///
+/// The table is what the runtime knows how to serve; the contract is what
+/// this instance was given. A node the contract does not name is not in
+/// the instance's tree at all, so it is neither opened nor described here.
+fn virtual_device_admitted(config: &InstanceConfig, index: usize) -> bool {
+    VIRTUAL_DEVICES
+        .get(index)
+        .is_some_and(|device| config.device_present(virtual_device_path(device.path)))
+}
+
+/// Which virtual device an open names, with the flags and mode it asked for.
+fn native_virtual_device(
+    config: &InstanceConfig,
+    host_pid: usize,
+    syscall: u64,
+    registers: &UserRegs,
+) -> Option<(usize, u64, u64)> {
+    let (path, flags, mode) = match syscall {
+        2 => (registers.rdi, registers.rsi, registers.rdx),
+        257 => (registers.rsi, registers.rdx, registers.r10),
+        _ => return None,
+    };
+    if let Some(index) = VIRTUAL_DEVICES
+        .iter()
+        .enumerate()
+        .position(|(index, device)| {
+            virtual_device_admitted(config, index)
+                && tracee_string_equals(host_pid, path as usize, virtual_device_path(device.path))
+        })
+    {
+        return Some((index, flags, mode));
+    }
+    if virtual_device_admitted(config, FIRST_TERMINAL_NODE) && native_console_reopen(host_pid, path)
+    {
+        return Some((FIRST_TERMINAL_NODE, flags, mode));
+    }
+    None
+}
+
+/// Which tree entry a path-inspecting call names, and where its answer goes.
+///
+/// A tree that only answered `open` would be invisible to everything that
+/// asks whether a device *exists* -- `systemd`'s `ConditionPathExists` on
+/// `/dev/console` is exactly that, and skips `console-getty` when the stat
+/// fails. The tree has to answer both, the way the virtual `/proc` does.
+fn native_virtual_device_stat(
+    config: &InstanceConfig,
+    host_pid: usize,
+    syscall: u64,
+    registers: &UserRegs,
+) -> Option<(usize, usize)> {
+    let (path, buffer) = match syscall {
+        4 | 6 => (registers.rdi, registers.rsi), // stat, lstat
+        262 => (registers.rsi, registers.rdx),   // newfstatat
+        332 => (registers.rsi, registers.r8),    // statx
+        21 => (registers.rdi, 0),                // access
+        269 | 439 => (registers.rsi, 0),         // faccessat, faccessat2
+        _ => return None,
+    };
+    VIRTUAL_DEVICES
+        .iter()
+        .enumerate()
+        .position(|(index, device)| {
+            virtual_device_admitted(config, index)
+                && tracee_string_equals(host_pid, path as usize, virtual_device_path(device.path))
+        })
+        .map(|index| (index, buffer as usize))
+}
+
+/// The device number a node carries, in the kernel's `dev_t` encoding.
+fn virtual_device_number(major: u32, minor: u32) -> u64 {
+    (u64::from(major & 0xfff) << 8)
+        | u64::from(minor & 0xff)
+        | (u64::from(major & !0xfff) << 32)
+        | (u64::from(minor & !0xff) << 12)
+}
+
+/// One node's `struct stat`, synthesised rather than copied from a host
+/// object.
+///
+/// A device the instance sees belongs to the tree, so the tree assigns its
+/// identity: one device number for the whole tree, and an inode number from
+/// the node's position in it. Describing a node by stating the host's
+/// `/dev/null`, or the pseudo-terminal behind the console, would report the
+/// host's device and inode numbers to the instance.
+///
+/// Every lane answers from this one description. `ttyname()` accepts the
+/// name it reads from `/proc/self/fd/N` only when stating that name yields
+/// the same file as stating the descriptor, so `fstat` on a console
+/// descriptor and `stat` of `/dev/console` have to agree down to the inode
+/// number; `login` refuses a terminal it cannot name -- "FATAL: bad tty".
+fn virtual_device_stat(index: usize) -> [u8; 144] {
+    const S_IFCHR: u32 = 0o020_000;
+    let mut stat = [0u8; 144];
+    let Some(device) = VIRTUAL_DEVICES.get(index) else {
+        return stat;
+    };
+    let now = clock_nanoseconds(CLOCK_REALTIME);
+    let seconds = (now / 1_000_000_000) as i64;
+    let nanoseconds = (now % 1_000_000_000) as i64;
+    stat[0..8].copy_from_slice(&u64::from(VIRTUAL_DEVICE_TREE_DEV).to_ne_bytes()); // st_dev
+    stat[8..16].copy_from_slice(&(index as u64 + 1).to_ne_bytes()); // st_ino
+    stat[16..24].copy_from_slice(&1u64.to_ne_bytes()); // st_nlink
+    stat[24..28].copy_from_slice(&(S_IFCHR | device.permissions).to_ne_bytes());
+    stat[28..32].copy_from_slice(&0u32.to_ne_bytes()); // st_uid
+    stat[32..36].copy_from_slice(&device.group.to_ne_bytes());
+    stat[40..48].copy_from_slice(&virtual_device_number(device.major, device.minor).to_ne_bytes());
+    stat[56..64].copy_from_slice(&4096i64.to_ne_bytes()); // st_blksize
+    for offset in [72usize, 88, 104] {
+        stat[offset..offset + 8].copy_from_slice(&seconds.to_ne_bytes());
+        stat[offset + 8..offset + 16].copy_from_slice(&nanoseconds.to_ne_bytes());
+    }
+    stat
+}
+
+/// The same node as a `struct statx`.
+///
+/// `stat` and `statx` are the same question asked into different buffers,
+/// and a caller that gets a different answer from each sees an incoherent
+/// filesystem. Coreutils reaches for `statx`, which is why a node answered
+/// only in `struct stat` still lists as a regular file.
+fn virtual_device_statx(index: usize) -> [u8; 256] {
+    const STATX_BASIC_STATS: u32 = 0x7ff;
+    const S_IFCHR: u16 = 0o020_000;
+    let mut statx = [0u8; 256];
+    let Some(device) = VIRTUAL_DEVICES.get(index) else {
+        return statx;
+    };
+    let now = clock_nanoseconds(CLOCK_REALTIME);
+    let seconds = (now / 1_000_000_000) as i64;
+    let nanoseconds = (now % 1_000_000_000) as u32;
+    statx[0..4].copy_from_slice(&STATX_BASIC_STATS.to_ne_bytes());
+    statx[4..8].copy_from_slice(&4096u32.to_ne_bytes()); // stx_blksize
+    statx[16..20].copy_from_slice(&1u32.to_ne_bytes()); // stx_nlink
+    statx[20..24].copy_from_slice(&0u32.to_ne_bytes()); // stx_uid
+    statx[24..28].copy_from_slice(&device.group.to_ne_bytes());
+    statx[28..30].copy_from_slice(&(S_IFCHR | device.permissions as u16).to_ne_bytes());
+    statx[32..40].copy_from_slice(&(index as u64 + 1).to_ne_bytes()); // stx_ino
+    for offset in [64usize, 80, 96, 112] {
+        statx[offset..offset + 8].copy_from_slice(&seconds.to_ne_bytes());
+        statx[offset + 8..offset + 12].copy_from_slice(&nanoseconds.to_ne_bytes());
+    }
+    statx[128..132].copy_from_slice(&device.major.to_ne_bytes()); // stx_rdev_major
+    statx[132..136].copy_from_slice(&device.minor.to_ne_bytes());
+    statx[136..140].copy_from_slice(&0u32.to_ne_bytes()); // stx_dev_major
+    statx[140..144].copy_from_slice(&VIRTUAL_DEVICE_TREE_DEV.to_ne_bytes()); // stx_dev_minor
+    statx
+}
+
+/// Describe one tree node into the caller's buffer, in the shape the call
+/// it came from expects. `access` asks only whether the node is there, and
+/// passes no buffer.
+fn native_write_device_stat(
+    host_pid: usize,
+    index: usize,
+    syscall: u64,
+    buffer: usize,
+) -> Result<(), &'static str> {
+    if index >= VIRTUAL_DEVICES.len() {
+        return Err("native device index out of range");
+    }
+    if buffer == 0 {
+        return Ok(());
+    }
+    let written = if syscall == 332 {
+        crate::supervisor::poke_tracee_bytes(host_pid, buffer, &virtual_device_statx(index))
+    } else {
+        crate::supervisor::poke_tracee_bytes(host_pid, buffer, &virtual_device_stat(index))
+    };
+    if written.is_err() {
+        return Err("native device stat write failed");
+    }
+    Ok(())
+}
+
+/// Serve one device open that the supervisor just redirected to the listener.
+///
+/// The host device is opened here, with the caller's own flags, and the
+/// descriptor is installed directly into the task: `SECCOMP_ADDFD_FLAG_SEND`
+/// makes the installed number the syscall's result, so the caller receives a
+/// real descriptor to a real device and every later read and write reaches
+/// it without passing through Ginux again.
+///
+/// Only a notification carrying the nonce this supervisor generated is
+/// served. A workload can invoke the trampoline itself, and without that
+/// check it would be asking the supervisor to open devices on its behalf
+/// outside any dispatch decision.
+fn native_serve_device(listener: usize, host_pid: usize, nonce: u64) -> Result<i64, &'static str> {
+    let mut notification = SeccompNotification {
+        id: 0,
+        pid: 0,
+        flags: 0,
+        data: SeccompData {
+            nr: 0,
+            arch: 0,
+            instruction_pointer: 0,
+            args: [0; 6],
+        },
+    };
+    if unsafe {
+        syscall3(
+            SYS_IOCTL_HOST,
+            listener,
+            SECCOMP_IOCTL_NOTIF_RECV,
+            &mut notification as *mut _ as usize,
+        )
+    } < 0
+    {
+        return Err("native device notification receive failed");
+    }
+    let expected = crate::supervisor::SYS_GINUX_DEVICE_TRAMPOLINE as i32;
+    if notification.pid as usize != host_pid
+        || notification.data.nr != expected
+        || notification.data.args[2] != nonce
+    {
+        let refusal = SeccompNotificationResponse {
+            id: notification.id,
+            value: 0,
+            error: -EPERM as i32,
+            flags: 0,
+        };
+        let _ = unsafe {
+            syscall3(
+                SYS_IOCTL_HOST,
+                listener,
+                SECCOMP_IOCTL_NOTIF_SEND,
+                &refusal as *const _ as usize,
+            )
+        };
+        return Err("native device notification mismatch");
+    }
+    let index = notification.data.args[0] as usize;
+    let flags = notification.data.args[1] as usize;
+    let Some(device) = VIRTUAL_DEVICES.get(index) else {
+        return Err("native device index out of range");
+    };
+    // A terminal entry names the caller's own console, which is this
+    // instance's, and the supervisor already holds it; opening the host's
+    // `/dev/console` would hand over the wrong terminal entirely. Everything
+    // else is opened on the host with exactly the flags the caller asked for.
+    let opened = if index >= FIRST_TERMINAL_NODE {
+        unsafe { syscall3(SYS_FCNTL_HOST, SUPERVISOR_CONSOLE_FD, 0, 0) }
+    } else {
+        unsafe {
+            syscall4(
+                SYS_OPENAT_HOST,
+                AT_FDCWD,
+                device.path.as_ptr() as usize,
+                flags,
+                0,
+            )
+        }
+    };
+    if opened < 0 {
+        let refusal = SeccompNotificationResponse {
+            id: notification.id,
+            value: 0,
+            error: opened as i32,
+            flags: 0,
+        };
+        if unsafe {
+            syscall3(
+                SYS_IOCTL_HOST,
+                listener,
+                SECCOMP_IOCTL_NOTIF_SEND,
+                &refusal as *const _ as usize,
+            )
+        } < 0
+        {
+            return Err("native device refusal failed");
+        }
+        return Ok(opened as i64);
+    }
+    // The descriptor is installed with the close-on-exec disposition the
+    // caller asked for; `newfd_flags` is the only place it can be set,
+    // because the task never performs the open itself.
+    const O_CLOEXEC: usize = 0o2_000_000;
+    let install = SeccompNotificationAddFd {
+        id: notification.id,
+        flags: SECCOMP_ADDFD_FLAG_SEND,
+        srcfd: opened as u32,
+        newfd: 0,
+        newfd_flags: if flags & O_CLOEXEC != 0 {
+            O_CLOEXEC as u32
+        } else {
+            0
+        },
+    };
+    let installed = unsafe {
+        syscall3(
+            SYS_IOCTL_HOST,
+            listener,
+            SECCOMP_IOCTL_NOTIF_ADDFD,
+            &install as *const _ as usize,
+        )
+    };
+    let _ = unsafe { syscall1(SYS_CLOSE_HOST, opened as usize) };
+    if installed < 0 {
+        return Err("native device descriptor install failed");
+    }
+    Ok(installed as i64)
+}
+
+fn native_killed_or_fail_device(instance: &mut Instance, pid: usize, host_pid: usize) {
+    if !tracee_killed(host_pid) {
+        native_fail(instance, pid, b"native virtual device resume failed");
     }
 }
 
@@ -6101,6 +6813,8 @@ fn supervise_native(
         mutation_owner: 0,
     };
     let mut next_descriptor_generation = 2u64;
+    let mut device_listener = -1isize;
+    let mut device_nonce = 0u64;
     let mut next_path_snapshot_slot = 1usize;
     let mut deferred_stops = [0i32; 128];
     let mut filesystem_barrier = ginux_fs_policy::namespace_commit::Barrier::new();
@@ -6806,12 +7520,15 @@ fn supervise_native(
         }
 
         if task.initial_exec_pending && entry_syscall == Some(59) {
-            let mut listener = -1isize;
-            if !direct_yield {
-                listener = native_duplicate_listener(host_pid, 3);
-                if listener < 0 {
-                    native_fail(instance, pid, b"native seccomp listener duplication failed");
-                }
+            let listener = native_duplicate_listener(host_pid, 3);
+            if listener < 0 {
+                native_fail(instance, pid, b"native seccomp listener duplication failed");
+            }
+            // Selective keeps the listener to serve device descriptors.
+            // Paranoid hands it to the yield broker below, which owns every
+            // notification on it, so devices are not served there yet.
+            if direct_yield {
+                device_listener = listener;
             }
             reduce_native_supervisor_authority(
                 instance,
@@ -8005,6 +8722,98 @@ fn supervise_native(
             native_fail(instance, pid, b"unexpected native syscall-exit stop");
         }
 
+        // A device in the tree Ginux owns, answered before the pathname lane
+        // claims the call. Nothing is snapshotted: the path is compared once,
+        // here, and what follows -- open device N with these flags -- never
+        // reads the caller's memory again, so there is no window for a
+        // sibling to change what was decided.
+        //
+        // The open cannot be completed at this stop. A descriptor can only be
+        // installed through a live notification, and a ptrace stop is not
+        // one, so the call is redirected to the private trampoline that the
+        // filter routes to the listener and served there.
+        // The same tree answers the calls that only ask about a path. The
+        // syscall is skipped and its result supplied here; statx is left to
+        // the ordinary route, because its buffer is not a `struct stat`.
+        if seccomp_entry && mode == 3 {
+            if let Some((index, buffer)) = native_virtual_device_stat(
+                instance.config(),
+                host_pid,
+                registers.orig_rax,
+                &registers,
+            ) {
+                let outcome = native_write_device_stat(host_pid, index, registers.orig_rax, buffer);
+                task.syscall = registers.orig_rax;
+                registers.orig_rax = u64::MAX;
+                task.awaiting_exit = true;
+                task.override_exit = true;
+                task.override_result = if outcome.is_ok() { 0 } else { -2 };
+                write_all(b"emulate surface=virtual-device-stat path=");
+                write_all(virtual_device_path(VIRTUAL_DEVICES[index].path));
+                write_all(b" result=");
+                write_i64(task.override_result);
+                write_all(b"\n");
+                tasks[task_index] = Some(task);
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                {
+                    native_killed_or_fail_device(instance, pid, host_pid);
+                }
+                continue;
+            }
+        }
+
+        let virtual_device = if seccomp_entry && mode == 3 && device_listener >= 0 {
+            native_virtual_device(instance.config(), host_pid, registers.orig_rax, &registers)
+        } else {
+            None
+        };
+        if let Some((index, flags, _)) = virtual_device {
+            device_nonce = device_nonce.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            registers.orig_rax = u64::from(crate::supervisor::SYS_GINUX_DEVICE_TRAMPOLINE);
+            registers.rdi = index as u64;
+            registers.rsi = flags;
+            registers.rdx = device_nonce;
+            task.awaiting_exit = false;
+            let device_table = task.descriptor_table;
+            tasks[task_index] = Some(task);
+            if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+            {
+                native_killed_or_fail_device(instance, pid, host_pid);
+                continue;
+            }
+            match native_serve_device(device_listener as usize, host_pid, device_nonce) {
+                Ok(result) => {
+                    // A terminal descriptor carries authority the plain
+                    // device nodes do not: writes to it are console output,
+                    // and a mode change on it is answered by the device tree
+                    // rather than reaching the host pseudo-terminal. The
+                    // open completed inside the notification, so there is no
+                    // syscall exit to record it at -- it is recorded here.
+                    if result >= 0 && index >= FIRST_TERMINAL_NODE {
+                        let table = &mut descriptor_tables[device_table];
+                        table.console_fd = result;
+                        if !native_fd_set(&mut table.console_fds, result as usize) {
+                            native_fail(instance, pid, b"native console descriptor table full");
+                        }
+                        native_fd_assign(
+                            &mut table.cloexec,
+                            result as usize,
+                            flags & O_CLOEXEC != 0,
+                        );
+                    }
+                    write_all(b"emulate surface=virtual-device path=");
+                    write_all(virtual_device_path(VIRTUAL_DEVICES[index].path));
+                    write_all(b" result=");
+                    write_i64(result);
+                    write_all(b"\n");
+                }
+                Err(reason) => native_fail(instance, pid, reason.as_bytes()),
+            }
+            continue;
+        }
+
         if seccomp_entry
             && mode == 3
             && task.path_call.phase == native_path::Phase::Idle
@@ -8223,8 +9032,14 @@ fn supervise_native(
                     .ok()
                     .and_then(|candidate| candidate.destinations().first().copied().flatten())
                     .map(|destination| destination.port);
+                let disconnect = snapshot
+                    .as_ref()
+                    .is_ok_and(native_network::Pending::is_disconnect);
                 if network_protocol.is_none() {
                     error = Some(-EPERM);
+                } else if disconnect {
+                    // Dissolving an association reaches no peer, so no port
+                    // policy applies; the copied address is replayed as is.
                 } else if let Some(port) = port {
                     if !instance.config().network_allows(
                         ingress,
@@ -8247,7 +9062,7 @@ fn supervise_native(
                     write_u64(EPERM as u64);
                     write_all(b"\n");
                 }
-                if error.is_none() && !ingress {
+                if error.is_none() && !ingress && !disconnect {
                     if let Some(source) = instance.config().network_source_ipv4() {
                         let socket_index = native_socket_object_index(
                             &descriptor_tables[task.descriptor_table],
@@ -8706,6 +9521,15 @@ fn supervise_native(
                     registers.rsi as usize,
                     true,
                 ),
+                452 if registers.r10 & 0x1000 != 0
+                    && native_fd_contains(
+                        &descriptor_tables[task.descriptor_table].console_fds,
+                        registers.rdi as u32 as usize,
+                    )
+                    && tracee_string_equals(host_pid, registers.rsi as usize, b"") =>
+                {
+                    false
+                }
                 452 => native_at_write_denied(
                     instance.config(),
                     root_descriptor,
@@ -9808,35 +10632,43 @@ fn supervise_native(
             {
                 let path = &virtual_path[..virtual_path_len.unwrap_or(0)];
                 let mut target = [0u8; NATIVE_PATH_MAX];
-                let target_len = native_virtual_proc_fd_number(path, task.virtual_id)
-                    .and_then(|fd| {
-                        native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64)
-                            .map(|descriptor| {
-                                let count = core::cmp::min(descriptor.path_len, target.len());
-                                target[..count].copy_from_slice(&descriptor.path[..count]);
-                                count
-                            })
-                            .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
-                    })
-                    .or_else(|| {
-                        // A standard stream that is not tracked as the console
-                        // is not /dev/console either.
-                        let not_console = native_virtual_proc_fd_number(path, task.virtual_id)
-                            .is_some_and(|fd| {
-                                fd <= 2
-                                    && !native_fd_contains(
-                                        &descriptor_tables[task.descriptor_table].console_fds,
-                                        fd,
-                                    )
-                            });
-                        if not_console {
-                            let link = b"/memfd:ginux-instance";
-                            target[..link.len()].copy_from_slice(link);
-                            Some(link.len())
-                        } else {
-                            native_virtual_kernel_link(path, task.virtual_id, &mut target)
-                        }
-                    });
+                // A console descriptor resolves to the instance's own
+                // console. The descriptor refers to the host pseudo-terminal
+                // the instance was launched on, so resolving it through the
+                // host's /proc yields a path that does not exist inside the
+                // root; `ttyname()` then fails, and `login` refuses a
+                // terminal it cannot name.
+                let proc_fd = native_virtual_proc_fd_number(path, task.virtual_id);
+                let console_fd = proc_fd.is_some_and(|fd| {
+                    native_fd_contains(&descriptor_tables[task.descriptor_table].console_fds, fd)
+                });
+                let target_len = if console_fd {
+                    let link = b"/dev/console";
+                    target[..link.len()].copy_from_slice(link);
+                    Some(link.len())
+                } else {
+                    proc_fd
+                        .and_then(|fd| {
+                            native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64)
+                                .map(|descriptor| {
+                                    let count = core::cmp::min(descriptor.path_len, target.len());
+                                    target[..count].copy_from_slice(&descriptor.path[..count]);
+                                    count
+                                })
+                                .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
+                        })
+                        .or_else(|| {
+                            // A standard stream that is not tracked as the
+                            // console is not /dev/console either.
+                            if proc_fd.is_some_and(|fd| fd <= 2) {
+                                let link = b"/memfd:ginux-instance";
+                                target[..link.len()].copy_from_slice(link);
+                                Some(link.len())
+                            } else {
+                                native_virtual_kernel_link(path, task.virtual_id, &mut target)
+                            }
+                        })
+                };
                 let (address, capacity) = if syscall == 89 {
                     (registers.rsi as usize, registers.rdx as usize)
                 } else {
@@ -10739,15 +11571,36 @@ fn supervise_native(
             }
             Action::Mediate
                 if mode == 3
+                    && syscall == 91
+                    && registers.rsi & !0o7777 == 0
+                    && native_console_descriptor(
+                        &descriptor_tables[task.descriptor_table].console_fds,
+                        host_pid,
+                        registers.rdi as usize,
+                    ) =>
+            {
+                write_all(b"emulate surface=virtual-console-mode result=0\n");
+                registers.orig_rax = u64::MAX;
+                task.awaiting_exit = true;
+                task.override_exit = true;
+                task.override_result = 0;
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                {
+                    native_fail(instance, pid, b"native virtual console fchmod failed");
+                }
+            }
+            Action::Mediate
+                if mode == 3
                     && syscall == 452
                     && registers.rdx & !0o7777 == 0
                     && registers.r10 == 0x1000
                     && tracee_string_equals(host_pid, registers.rsi as usize, b"")
-                    && {
-                        let mut target = [0u8; 64];
-                        native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
-                            .is_some_and(|length| &target[..length] == b"/dev/console")
-                    } =>
+                    && native_console_descriptor(
+                        &descriptor_tables[task.descriptor_table].console_fds,
+                        host_pid,
+                        registers.rdi as usize,
+                    ) =>
             {
                 write_all(b"emulate surface=virtual-console-mode result=0\n");
                 registers.orig_rax = u64::MAX;
@@ -13433,15 +14286,13 @@ fn read_tracee_u32(pid: usize, address: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(word.to_ne_bytes()[..4].try_into().ok()?))
 }
 
+/// The instance console, as `fstat` on a console descriptor reports it.
+///
+/// The console is a node of the device tree, so it is described exactly as
+/// `stat` of `/dev/console` describes it; see [`virtual_device_stat`] for
+/// why the two have to agree.
 fn virtual_console_stat() -> [u8; 144] {
-    let mut stat = [0u8; 144];
-    stat[0..8].copy_from_slice(&1u64.to_ne_bytes());
-    stat[8..16].copy_from_slice(&1u64.to_ne_bytes());
-    stat[16..24].copy_from_slice(&1u64.to_ne_bytes());
-    stat[24..28].copy_from_slice(&0o20_600u32.to_ne_bytes());
-    stat[40..48].copy_from_slice(&0x500u64.to_ne_bytes());
-    stat[56..64].copy_from_slice(&4096i64.to_ne_bytes());
-    stat
+    virtual_device_stat(FIRST_TERMINAL_NODE)
 }
 
 fn tracee_string_equals(pid: usize, address: usize, expected: &[u8]) -> bool {

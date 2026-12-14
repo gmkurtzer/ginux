@@ -1,0 +1,9 @@
+# Rocky Linux 10 RPM builder used by `make rpm` on hosts that are not Rocky.
+# BASE_IMAGE is pinned by digest in config/rocky-instance-image.env.
+ARG BASE_IMAGE=rockylinux/rockylinux:10
+FROM ${BASE_IMAGE}
+
+RUN dnf -y install epel-release && \
+    dnf -y install rpm-build rpmlint rust cargo rust-std-static clang gcc \
+        systemd-rpm-macros jemalloc && \
+    dnf clean all

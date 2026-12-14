@@ -1,4 +1,5 @@
-#!/bin/sh
+#!/bin/bash
+# bash, not sh: the runtime control channel is descriptor 10, which dash cannot redirect.
 set -eu
 
 state_root=${GINUX_STATE_ROOT:-/var/lib/ginux}
@@ -371,6 +372,37 @@ materialize_runtime_config() {
     resolve_network_config "$materialize_output"
 }
 
+# Whether this process holds host root, as opposed to a root that exists only
+# inside a user namespace. The initial user namespace always maps the whole
+# identity space as `0 0 4294967295`; any other mapping means uid 0 holds no
+# authority over the host. Mirrors the runtime's own test, so the two agree on
+# whether privileged preparation is possible.
+host_root_is_real() {
+    test "$(id -u)" -eq 0 || return 1
+    test -r /proc/self/uid_map || return 0
+    read -r map_inner map_outer map_count _ < /proc/self/uid_map || return 0
+    test "$map_inner" = 0 && test "$map_outer" = 0 && test "$map_count" = 4294967295
+}
+
+# How the runtime is launched. It chroots into the instance root, which needs
+# CAP_SYS_CHROOT; an unprivileged caller obtains that from a user namespace
+# that maps its own uid to 0. The runtime then recognises that root as
+# namespaced and keeps the caller's identity instead of dropping to the host
+# nobody, which is not mapped there and holds no authority anyway.
+#
+# A single mapping is enough, so this needs no /etc/subuid entry and no
+# setuid helper.
+runtime_launcher() {
+    if host_root_is_real; then
+        return 0
+    fi
+    command -v unshare >/dev/null 2>&1 || {
+        printf 'unprivileged start needs unshare(1) for a user namespace\n' >&2
+        exit 69
+    }
+    printf 'unshare -Ur'
+}
+
 prepare_root() {
     root=$1
     mkdir -p \
@@ -393,23 +425,28 @@ prepare_root() {
     # materialized nodes left by an older runtime, retaining only mountpoints.
     find "$root/proc" -mindepth 1 -delete
     find "$root/sys" -mindepth 1 -delete
-    for device_spec in 'console 5 0 600' 'null 1 3 666' 'zero 1 5 666' 'random 1 8 666' 'urandom 1 9 666'; do
-        device_ifs=$IFS
-        IFS=' '
-        set -- $device_spec
-        IFS=$device_ifs
-        test -e "$root/dev/$1" || mknod -m "$4" "$root/dev/$1" c "$2" "$3"
-    done
-    # The runtime drops root-launched workloads to the host nobody identity.
-    # Ginux maintains instance-visible credentials independently.
-    chown -R 65534:65534 "$root"
+    # The device tree's names are not written here. The runtime rebuilds
+    # them in the instance root from the contract on every start, so the
+    # names on disk follow a contract that changes and cannot drift from
+    # the nodes the supervisor serves.
+    #
+    # The ownership change only matters when the runtime is going to drop to
+    # the host nobody identity, which it does not do when its own root is
+    # namespaced.
+    if host_root_is_real; then
+        chown -R 65534:65534 "$root"
+    else
+        printf 'GINUX_PREPARE: unprivileged root=%s ownership=caller\n' "$root" >&2
+    fi
     find "$root" -type d -exec chmod u+w {} +
     test ! -e "$root/etc/shadow" || chmod 600 "$root/etc/shadow"
     allocator_library=${GINUX_ALLOCATOR_LIBRARY:-/usr/lib64/ginux/libginux_allocator.so}
     if test -r "$allocator_library"; then
         install -D -m 0755 "$allocator_library" \
             "$root/usr/lib64/ginux/libginux_allocator.so"
-        chown 65534:65534 "$root/usr/lib64/ginux/libginux_allocator.so"
+        if host_root_is_real; then
+            chown 65534:65534 "$root/usr/lib64/ginux/libginux_allocator.so"
+        fi
     fi
 }
 
@@ -920,6 +957,7 @@ run_runtime() {
     else
         exec 10>&-
     fi
+    runtime_prefix=$(runtime_launcher)
     record_runtime "$runtime_directory" "$$"
     materialize_runtime_config \
         "$directory/config.toml" "$directory/deployment.state" "$directory/runtime.toml"
@@ -953,7 +991,8 @@ EOF
             "$hook_index" "$hook_timeout" "$hook_failure" >>"$directory/audit.log"
         set +e
         timeout --signal=TERM --kill-after=2 "$hook_timeout" \
-            "$runtime" native-hook "$directory/runtime.toml" "$directory/root" "$hook_index" \
+            $runtime_prefix "$runtime" native-hook "$directory/runtime.toml" \
+            "$directory/root" "$hook_index" \
             >>"$directory/audit.log" 2>&1
         hook_status=$?
         set -e
@@ -974,7 +1013,8 @@ EOF
         fi
         hook_index=$((hook_index + 1))
     done
-    exec "$runtime" native "$directory/runtime.toml" "$directory/root" configured \
+    exec $runtime_prefix "$runtime" native "$directory/runtime.toml" "$directory/root" \
+        configured \
         2>>"$directory/audit.log"
 }
 

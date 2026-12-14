@@ -434,16 +434,125 @@ fn collect_whiteouts<R: Read>(archive: &mut Archive<R>) -> Result<Vec<PathBuf>, 
 fn unpack_entries<R: Read>(mut archive: Archive<R>, destination: &Path) -> Result<(), String> {
     archive.set_preserve_permissions(true);
     archive.set_preserve_mtime(true);
-    archive.set_unpack_xattrs(true);
+    // Extended attributes are not restored. What published layers actually
+    // carry here is overlayfs bookkeeping -- Rocky's `etc/machine-id` ships
+    // `user.overlay.origin` -- which describes the filesystem the image was
+    // built on, not the rootfs being assembled, and which cannot be set on a
+    // mode `0444` file without `CAP_DAC_OVERRIDE`. Restoring it only works
+    // when unpacking as root, and even then it writes a stale reference into
+    // the instance root.
+    //
+    // Nothing is lost that the instance could use: `security.capability` is
+    // inert under the `NoNewPrivs` the runtime sets, and no SELinux labeling
+    // is applied to an instance root.
+    archive.set_unpack_xattrs(false);
+    // Directory modes are applied after every entry is written, not as each
+    // directory appears. A layer may carry a directory the image intends to
+    // be read-only, and its own contents follow it in the archive: Rocky's
+    // `etc/pki/ca-trust/extracted/pem/directory-hash` is `dr-xr-xr-x` and is
+    // immediately followed by the symlinks inside it. Sealing it on sight
+    // makes those entries unwritable, which `CAP_DAC_OVERRIDE` hides when
+    // unpacking as root and which fails with `EACCES` when unpacking as an
+    // ordinary user. GNU tar delays the same restoration for the same
+    // reason.
+    let mut deferred: Vec<(PathBuf, u32)> = Vec::new();
     for entry in archive.entries().map_err(io_error)? {
         let mut entry = entry.map_err(io_error)?;
         let path = safe_tar_path(&entry.path().map_err(io_error)?)?;
         if is_whiteout(&path) {
             continue;
         }
-        entry
-            .unpack_in(destination)
-            .map_err(|error| format!("unable to unpack OCI entry {}: {error}", path.display()))?;
+        let directory_mode = if entry.header().entry_type().is_dir() {
+            entry.header().mode().ok()
+        } else {
+            replace_existing(&destination.join(&path))?;
+            None
+        };
+        entry.unpack_in(destination).map_err(|error| {
+            format!(
+                "unable to unpack OCI entry {}: {}",
+                path.display(),
+                error_chain(&error)
+            )
+        })?;
+        if let Some(mode) = directory_mode {
+            if mode & 0o200 == 0 {
+                // `unpack_in` has already applied the read-only mode, so
+                // reopen the directory for writing now and record the mode
+                // the image asked for; it is restored once the layer is
+                // fully written.
+                let target = destination.join(&path);
+                reopen_directory(&target, mode)?;
+                deferred.push((target, mode));
+            }
+        }
+    }
+    restore_directory_modes(deferred)
+}
+
+/// Render an error together with its causes. `tar` reports a wrapper whose
+/// own message names only the path, so the operation that actually failed,
+/// and its errno, live one or more levels down.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut rendered = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        rendered.push_str(": ");
+        rendered.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    rendered
+}
+
+/// Remove whatever a later layer is about to replace.
+///
+/// Overlaying layers means a later entry supersedes an earlier one, so the
+/// old path has to go. Opening it for writing is not enough: an image may
+/// ship a file read-only and then replace it in a later layer, as Rocky does
+/// with `etc/machine-id` (`-r--r--r--` in both layers). Unpacking as root
+/// overwrites it anyway through `CAP_DAC_OVERRIDE`; an ordinary user gets
+/// `EACCES`. A directory is left alone, because later entries are unpacked
+/// into it rather than over it.
+fn replace_existing(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => fs::remove_file(path)
+            .map_err(|error| format!("unable to replace OCI entry {}: {error}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+/// Make a directory writable by its owner again after `unpack_in` sealed it,
+/// so the entries that follow it in the archive can still be created.
+fn reopen_directory(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700)).map_err(|error| {
+        format!(
+            "unable to reopen OCI directory {} for unpacking: {error}",
+            path.display()
+        )
+    })
+}
+
+/// Apply the modes held back during unpacking, deepest path first so that a
+/// parent is never sealed before its own children have been restored.
+fn restore_directory_modes(mut deferred: Vec<(PathBuf, u32)>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    deferred.sort_by(|left, right| {
+        right
+            .0
+            .components()
+            .count()
+            .cmp(&left.0.components().count())
+    });
+    for (path, mode) in deferred {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|error| {
+            format!(
+                "unable to restore OCI directory mode for {}: {error}",
+                path.display()
+            )
+        })?;
     }
     Ok(())
 }

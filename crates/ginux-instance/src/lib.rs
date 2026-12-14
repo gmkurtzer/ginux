@@ -1250,6 +1250,20 @@ impl InstanceConfig {
         !policy_path_matches(&self.device_create, path)
     }
 
+    /// Whether the contract gives the instance this device at all.
+    ///
+    /// A node the contract neither reads nor writes is not part of the
+    /// instance's device tree, so it is not presented under `/dev`: the
+    /// tree an instance sees is the one its contract describes, not a
+    /// fixed set the runtime happens to know how to serve. Read and write
+    /// are taken together because a device admitted for one of them
+    /// exists; which operations it then admits is the deny lane's
+    /// decision, not this one's.
+    pub fn device_present(&self, path: &[u8]) -> bool {
+        policy_path_matches(&self.device_read, path)
+            || policy_path_matches(&self.device_write, path)
+    }
+
     pub fn translated_port(&self, protocol: NetworkProtocol, internal: u16) -> Option<u16> {
         for forward in self.port_forwards.as_slice() {
             let mut parts = forward.as_bytes().split(|byte| *byte == b'/');
