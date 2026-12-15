@@ -8743,14 +8743,53 @@ fn supervise_native(
                 &registers,
             ) {
                 let outcome = native_write_device_stat(host_pid, index, registers.orig_rax, buffer);
-                task.syscall = registers.orig_rax;
+                let stat_syscall = registers.orig_rax;
+                task.syscall = stat_syscall;
                 registers.orig_rax = u64::MAX;
                 task.awaiting_exit = true;
                 task.override_exit = true;
                 task.override_result = if outcome.is_ok() { 0 } else { -2 };
-                write_all(b"emulate surface=virtual-device-stat path=");
+                // Answered here rather than in the dispatch below, and so
+                // recorded here: asking the tree about a device is an
+                // exercise of authority and leaves the same evidence as
+                // any other call.
+                let rule = contract.runtime_rule(stat_syscall, None);
+                sequence += 1;
+                write_all(b"GINUX_NATIVE_AUDIT: sequence=");
+                write_u64(sequence);
+                write_all(b" instance=");
+                write_all(audit_instance_id.as_bytes());
+                write_all(b" virtual-pid=");
+                write_u64(task.virtual_id.pid as u64);
+                write_all(b" contract=");
+                write_all(contract.digest());
+                write_all(b" operation=");
+                if let Some(rule) = rule {
+                    write_all(rule.operation.id.as_bytes());
+                    write_all(b" policy-source=");
+                    write_all(rule.source.as_bytes());
+                    write_all(b" policy-rule=");
+                    write_u64(rule.source_rule as u64);
+                } else {
+                    write_all(b"unknown");
+                    write_all(b" policy-source=default-deny");
+                }
+                write_all(b" phase=entry syscall=");
+                write_u64(stat_syscall);
+                write_all(b" path=");
                 write_all(virtual_device_path(VIRTUAL_DEVICES[index].path));
-                write_all(b" result=");
+                write_all(b" action=emulate surface=virtual-device-stat result=");
+                write_i64(task.override_result);
+                write_all(b"\n");
+                write_all(b"GINUX_NATIVE_AUDIT: sequence=");
+                write_u64(sequence);
+                write_all(b" instance=");
+                write_all(audit_instance_id.as_bytes());
+                write_all(b" virtual-pid=");
+                write_u64(task.virtual_id.pid as u64);
+                write_all(b" contract=");
+                write_all(contract.digest());
+                write_all(b" phase=exit result=");
                 write_i64(task.override_result);
                 write_all(b"\n");
                 tasks[task_index] = Some(task);
@@ -8769,6 +8808,93 @@ fn supervise_native(
             None
         };
         if let Some((index, flags, _)) = virtual_device {
+            // The open is judged and recorded here rather than in the
+            // dispatch below, because serving it has to happen before the
+            // pathname lane claims the call. It is still judged against the
+            // contract and still produces an audit record: a device open is
+            // an exercise of authority and leaves the same evidence as any
+            // other, with its own sequence number and the rule that
+            // admitted it.
+            let node = &VIRTUAL_DEVICES[index];
+            let device_path = virtual_device_path(node.path);
+            let device_syscall = registers.orig_rax;
+            // Presence admits the name; the access the open asks for is
+            // judged against the list that matches it, so a device the
+            // contract only reads cannot be opened for writing.
+            const O_ACCESS_MODE: u64 = 3;
+            const O_WRITE_ONLY: u64 = 1;
+            const O_READ_WRITE: u64 = 2;
+            let access = flags & O_ACCESS_MODE;
+            let wants_write = access == O_WRITE_ONLY || access == O_READ_WRITE;
+            let wants_read = access != O_WRITE_ONLY;
+            // A terminal is the console, and console reads and writes are
+            // the operations the catalog already names for it.
+            let semantic = if index >= FIRST_TERMINAL_NODE {
+                Some(if wants_write {
+                    "device.console.write"
+                } else {
+                    "device.console.read"
+                })
+            } else {
+                None
+            };
+            let rule = contract.runtime_rule(device_syscall, semantic);
+            let admitted = (!wants_read || instance.config().device_read_allowed(device_path))
+                && (!wants_write || instance.config().device_write_allowed(device_path))
+                && !matches!(rule.map(|rule| rule.action), Some(ContractAction::Deny(_)));
+            sequence += 1;
+            write_all(b"GINUX_NATIVE_AUDIT: sequence=");
+            write_u64(sequence);
+            write_all(b" instance=");
+            write_all(audit_instance_id.as_bytes());
+            write_all(b" virtual-pid=");
+            write_u64(task.virtual_id.pid as u64);
+            write_all(b" contract=");
+            write_all(contract.digest());
+            write_all(b" operation=");
+            if let Some(rule) = rule {
+                write_all(rule.operation.id.as_bytes());
+                write_all(b" policy-source=");
+                write_all(rule.source.as_bytes());
+                write_all(b" policy-rule=");
+                write_u64(rule.source_rule as u64);
+            } else {
+                write_all(b"unknown");
+                write_all(b" policy-source=default-deny");
+            }
+            write_all(b" phase=entry syscall=");
+            write_u64(device_syscall);
+            write_all(b" path=");
+            write_all(device_path);
+            if !admitted {
+                write_all(b" action=deny surface=virtual-device result=");
+                write_i64(-crate::supervisor::EACCES);
+                write_all(b"\n");
+                write_all(b"GINUX_NATIVE_AUDIT: sequence=");
+                write_u64(sequence);
+                write_all(b" instance=");
+                write_all(audit_instance_id.as_bytes());
+                write_all(b" virtual-pid=");
+                write_u64(task.virtual_id.pid as u64);
+                write_all(b" contract=");
+                write_all(contract.digest());
+                write_all(b" phase=exit result=");
+                write_i64(-crate::supervisor::EACCES);
+                write_all(b"\n");
+                task.syscall = device_syscall;
+                registers.orig_rax = u64::MAX;
+                task.awaiting_exit = true;
+                task.override_exit = true;
+                task.override_result = -crate::supervisor::EACCES;
+                tasks[task_index] = Some(task);
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                {
+                    native_killed_or_fail_device(instance, pid, host_pid);
+                }
+                continue;
+            }
+            write_all(b" action=emulate surface=virtual-device result=pending\n");
             device_nonce = device_nonce.wrapping_add(0x9e37_79b9_7f4a_7c15);
             registers.orig_rax = u64::from(crate::supervisor::SYS_GINUX_DEVICE_TRAMPOLINE);
             registers.rdi = index as u64;
@@ -8776,6 +8902,7 @@ fn supervise_native(
             registers.rdx = device_nonce;
             task.awaiting_exit = false;
             let device_table = task.descriptor_table;
+            let virtual_pid = task.virtual_id.pid as u64;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                 || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
@@ -8803,9 +8930,15 @@ fn supervise_native(
                             flags & O_CLOEXEC != 0,
                         );
                     }
-                    write_all(b"emulate surface=virtual-device path=");
-                    write_all(virtual_device_path(VIRTUAL_DEVICES[index].path));
-                    write_all(b" result=");
+                    write_all(b"GINUX_NATIVE_AUDIT: sequence=");
+                    write_u64(sequence);
+                    write_all(b" instance=");
+                    write_all(audit_instance_id.as_bytes());
+                    write_all(b" virtual-pid=");
+                    write_u64(virtual_pid);
+                    write_all(b" contract=");
+                    write_all(contract.digest());
+                    write_all(b" phase=exit result=");
                     write_i64(result);
                     write_all(b"\n");
                 }
