@@ -306,8 +306,11 @@ impl AddressSpace {
         }
         let first = offset / PAGE_SIZE;
         let last = (offset + length - 1) / PAGE_SIZE;
-        for page in first..=last {
-            self.permissions[page] |= permissions;
+        // Sliced rather than indexed by a range: an out-of-range `last`
+        // still has to fault here, which an iterator built with `skip` and
+        // `take` would pass over silently.
+        for page in &mut self.permissions[first..=last] {
+            *page |= permissions;
         }
         Ok(())
     }
