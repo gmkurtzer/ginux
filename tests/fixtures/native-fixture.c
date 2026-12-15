@@ -578,6 +578,70 @@ __asm__(".global native_gap_dup2\n"
         "pop %r12\n"
         "ret\n");
 
+/* A CLONE_FILES thread that spins with no system call until *stop is set. */
+long native_spin(word flags, word stack, volatile long *stop);
+__asm__(".global native_spin\n"
+        "native_spin:\n"
+        "push %r12\n"
+        "mov %rdx, %r12\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "1: pause\n"
+        "cmpq $0, (%r12)\n"
+        "je 1b\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r12\n"
+        "ret\n");
+
+/* A CLONE_FILES thread that dup2s `denied` and `allowed` onto `target` in
+ * turn until *stop is set, then exits. */
+long native_dup2_alternate(word flags, word stack, word denied, word allowed, word target,
+                           volatile long *stop);
+__asm__(".global native_dup2_alternate\n"
+        "native_dup2_alternate:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "push %r14\n"
+        "push %r15\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r13\n"
+        "mov %r8, %r14\n"
+        "mov %r9, %r15\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "1: mov $33, %eax\n"
+        "mov %r12, %rdi\n"
+        "mov %r14, %rsi\n"
+        "syscall\n"
+        "mov $33, %eax\n"
+        "mov %r13, %rdi\n"
+        "mov %r14, %rsi\n"
+        "syscall\n"
+        "cmpq $0, (%r15)\n"
+        "je 1b\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r15\n"
+        "pop %r14\n"
+        "pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
 /* Append TEXT, or the decimal VALUE, to LINE at *LENGTH. */
 static void append_text(char *line, word *length, const char *text)
 {
@@ -1534,6 +1598,11 @@ long native_fixture_main(const word *stack)
         return 0;
     }
     case '5': {
+        if (scenario[1] == 'm') {
+            print_result("GINUX_FIXTURE: inherited-memfd-ftruncate=", call3(77, 0, 123, 0));
+            print_result("GINUX_FIXTURE: inherited-memfd-fallocate=", call4(285, 0, 0, 0, 234));
+            return 0;
+        }
         /* Metadata changes through a denied file: timestamps and xattrs. */
         static long stamp[4] = {1000000000, 0, 1000000000, 0};
         long denied = call3(2, (word)"/deny/file", 0 /* O_RDONLY */, 0);
@@ -1608,6 +1677,68 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: metadata-cwd-chdir-denied=", call3(80, (word)"/deny", 0, 0));
         print_result("GINUX_FIXTURE: metadata-cwd-empty-denied=",
                      call4(280, -100, (word)"", (word)stamp, 0x1000));
+        /* A memfd has no instance path and no name a deny entry could cover:
+         * sizing it works. A pipe stays refused, as does stdin, which the
+         * test makes an unlinked file called "memfd:x" in the denied
+         * directory: its name is judged, not recognised as a memfd. */
+        {
+            long memfd = call3(319, (word)"x", 0, 0);
+            print_result("GINUX_FIXTURE: metadata-memfd-created=", memfd >= 0);
+            print_result("GINUX_FIXTURE: metadata-memfd-ftruncate=", call3(77, memfd, 100, 0));
+            print_result("GINUX_FIXTURE: metadata-memfd-ftruncate-size=",
+                         call3(8, memfd, 0, 2 /* SEEK_END */));
+            print_result("GINUX_FIXTURE: metadata-memfd-fallocate=",
+                         call4(285, memfd, 0, 0, 200));
+            print_result("GINUX_FIXTURE: metadata-memfd-fallocate-size=",
+                         call3(8, memfd, 0, 2));
+            print_result("GINUX_FIXTURE: metadata-memfd-futimens-denied=",
+                         call4(280, memfd, 0, (word)stamp, 0));
+            print_result("GINUX_FIXTURE: metadata-memfd-fsetxattr-denied=",
+                         call6(190, memfd, (word)"user.ginux", (word)"denied", 6, 0, 0));
+            int pipe_fds[2] = {-1, -1};
+            print_result("GINUX_FIXTURE: metadata-pipe-ftruncate-denied=",
+                         call3(293, (word)pipe_fds, 0, 0) < 0
+                             ? -1000 : call3(77, pipe_fds[1], 0, 0));
+            print_result("GINUX_FIXTURE: metadata-named-memfd-ftruncate-denied=",
+                         call3(77, 0, 0, 0));
+        }
+        return 0;
+    }
+    case ';': {
+        /* stdin is a writable descriptor of a denied file. One thread puts
+         * it and an allowed file onto number 7 in turn while this one
+         * truncates 7 to one byte: each call must be judged and run on the
+         * same file, so the denied file never shrinks. */
+        static volatile long stop;
+        static long stamp[2];
+        word stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        word spin_stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        long allowed = call3(2, (word)"/allowed", 1 /* O_WRONLY */, 0);
+        long accepted = 0, refused = 0, other = 0, size = 4;
+        if (allowed < 0 || call3(33, allowed, 7, 0) != 7) return 93;
+        /* The instance has one CPU. A thread that only spins keeps the
+         * resumed ftruncate caller waiting, which gives the other thread's
+         * dup2 time to land between the judgment and the call. */
+        if (native_spin(0x50f00, spin_stack + 16384, &stop) <= 0) return 95;
+        if (native_dup2_alternate(0x50f00, stack + 16384, 0, allowed, 7, &stop) <= 0) return 94;
+        call3(228, 1 /* CLOCK_MONOTONIC */, (word)stamp, 0);
+        long start = stamp[0] * 1000 + stamp[1] / 1000000;
+        for (;;) {
+            for (int round = 0; round < 64; ++round) {
+                long result = call3(77, 7, 1, 0);
+                if (result == 0) ++accepted;
+                else if (result == -1) ++refused;
+                else ++other;
+            }
+            size = call3(8, 0, 0, 2 /* SEEK_END */);
+            call3(228, 1, (word)stamp, 0);
+            if (size != 4 || stamp[0] * 1000 + stamp[1] / 1000000 - start >= 2000) break;
+        }
+        stop = 1;
+        print_result("GINUX_FIXTURE: resize-race-allowed-seen=", accepted > 0);
+        print_result("GINUX_FIXTURE: resize-race-denied-seen=", refused > 0);
+        print_result("GINUX_FIXTURE: resize-race-other=", other);
+        print_result("GINUX_FIXTURE: resize-race-denied-size=", size);
         return 0;
     }
     case 'R': {

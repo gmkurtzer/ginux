@@ -120,6 +120,7 @@ const TIOCGPGRP: u64 = 0x540f;
 const TIOCSPGRP: u64 = 0x5410;
 const SYS_MMAP_HOST: usize = 9;
 const SYS_FUTEX_HOST: usize = 202;
+const SYS_NEWFSTATAT_HOST: usize = 262;
 const SYS_CLOSE_RANGE_HOST: usize = 436;
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
@@ -3618,7 +3619,7 @@ const EMPTY_NATIVE_DESCRIPTOR_TABLE: NativeDescriptorTable = NativeDescriptorTab
     mutation_owner: 0,
 };
 
-fn native_descriptor_barrier_syscall(syscall: u64) -> bool {
+fn native_descriptor_barrier_syscall(syscall: u64, has_write_deny: bool) -> bool {
     matches!(
         syscall,
         2 | 3
@@ -3641,12 +3642,10 @@ fn native_descriptor_barrier_syscall(syscall: u64) -> bool {
             | 299
             | 316
             | 332
-            | 190
-            | 199
             | 435..=437
             | 439
             | 452
-    )
+    ) || (has_write_deny && matches!(syscall, 77 | 190 | 199 | 285))
 }
 
 #[derive(Clone, Copy)]
@@ -6202,6 +6201,7 @@ fn supervise_native(
         tracing: true,
         limits: native_default_limits(),
     });
+    let memfd_device = native_probe_memfd_device();
     loop {
         let deferred_ready = |slot: usize, status: &i32| {
             if *status == 0 {
@@ -7023,7 +7023,15 @@ fn supervise_native(
             // Namespace acquisition precedes descriptor-table acquisition.
             // The reverse order can deadlock when a shared-table sibling owns
             // the namespace generation and must reach its exit stop.
-            if native_descriptor_barrier_syscall(syscall) && task.descriptor_barrier == usize::MAX {
+            if native_descriptor_barrier_syscall(
+                syscall,
+                !instance
+                    .config()
+                    .filesystem_write_deny
+                    .as_slice()
+                    .is_empty(),
+            ) && task.descriptor_barrier == usize::MAX
+            {
                 let table = task.descriptor_table;
                 if descriptor_tables[table].mutation_owner != 0 {
                     native_fail(
@@ -8828,9 +8836,14 @@ fn supervise_native(
                 // fsetxattr, fremovexattr, ftruncate and fallocate act on the
                 // descriptor's file. An O_RDONLY open passes the open-time
                 // write judgment, so the descriptor's target is judged here,
-                // exactly as for the metadata calls below.
-                190 | 199 | 77 | 285 => {
+                // exactly as for the metadata calls below (descriptor-based
+                // write/pwrite are not mediated). Sizing a memfd is the usual
+                // first step after creating one, so 77 and 285 let a memfd
+                // through while metadata calls on memfds stay refused.
+                190 | 199 => native_fd_write_denied(instance.config(), host_pid, registers.rdi),
+                77 | 285 => {
                     native_fd_write_denied(instance.config(), host_pid, registers.rdi)
+                        && !native_fd_is_memfd(host_pid, registers.rdi, memfd_device)
                 }
                 // utimensat: a NULL path is futimens on the descriptor, an
                 // empty path with AT_EMPTY_PATH acts on the descriptor, and
@@ -13947,7 +13960,6 @@ fn native_resolve_instance_path(
     output: &mut [u8],
     follow_final: bool,
 ) -> Option<usize> {
-    const SYS_NEWFSTATAT_HOST: usize = 262;
     const AT_SYMLINK_NOFOLLOW: usize = 0x100;
     const S_IFMT: u32 = 0o170000;
     const S_IFLNK: u32 = 0o120000;
@@ -14173,11 +14185,13 @@ fn native_at_write_denied(
     )
 }
 
-/// A write to the file `dirfd` names (fsetxattr, fremovexattr, futimens, or
-/// an AT_EMPTY_PATH call): the cwd for AT_FDCWD, otherwise the descriptor's
-/// instance path, with an unlinked file judged by its last path. A
-/// descriptor with no instance path (a pipe, a socket, the console, a file
-/// outside the root) is denied. Returns at once when the deny list is empty.
+/// A write to the file `dirfd` names (fsetxattr, fremovexattr, futimens,
+/// ftruncate, fallocate, or an AT_EMPTY_PATH call): the cwd for AT_FDCWD,
+/// otherwise the descriptor's instance path, with an unlinked file judged by
+/// its last path. A descriptor with no instance path (a pipe, a socket, the
+/// console, a memfd, a file outside the root) is denied; ftruncate and
+/// fallocate exempt memfds on top of this check while metadata calls keep the
+/// refusal. Returns at once when the deny list is empty.
 #[inline(never)]
 fn native_fd_write_denied(config: &InstanceConfig, host_pid: usize, dirfd: u64) -> bool {
     if config.filesystem_write_deny.as_slice().is_empty() {
@@ -14203,6 +14217,90 @@ fn native_fd_write_denied(config: &InstanceConfig, host_pid: usize, dirfd: u64) 
         write_all(b"\n");
     }
     denied
+}
+
+/// Build the NUL-terminated `/proc/<host_pid>/fd/<fd>` path in `output`.
+fn native_proc_fd_link(host_pid: usize, fd: usize, output: &mut [u8]) -> Option<usize> {
+    let mut length = 0usize;
+    native_buffer_append(output, &mut length, b"/proc/")?;
+    native_buffer_append_u32(output, &mut length, u32::try_from(host_pid).ok()?)?;
+    native_buffer_append(output, &mut length, b"/fd/")?;
+    native_buffer_append_u32(output, &mut length, u32::try_from(fd).ok()?)?;
+    if length >= output.len() {
+        return None;
+    }
+    output[length] = 0;
+    Some(length)
+}
+
+/// Probe the device number of the kernel's shared memfd mount once at
+/// supervisor startup. Returns `None` if `memfd_create` is unavailable.
+fn native_probe_memfd_device() -> Option<u64> {
+    const MFD_CLOEXEC: usize = 1;
+    const MFD_NOEXEC_SEAL: usize = 8;
+    let mut own = unsafe {
+        syscall2(
+            ginux_core::SYS_MEMFD_CREATE as usize,
+            c"ginux-memfd-probe".as_ptr() as usize,
+            MFD_CLOEXEC | MFD_NOEXEC_SEAL,
+        )
+    };
+    if own < 0 {
+        own = unsafe {
+            syscall2(
+                ginux_core::SYS_MEMFD_CREATE as usize,
+                c"ginux-memfd-probe".as_ptr() as usize,
+                MFD_CLOEXEC,
+            )
+        };
+    }
+    if own < 0 {
+        return None;
+    }
+    let mut own_stat = [0u64; 18];
+    let result = unsafe { syscall2(SYS_FSTAT, own as usize, own_stat.as_mut_ptr() as usize) };
+    let _ = unsafe { syscall1(SYS_CLOSE_HOST, own as usize) };
+    (result == 0).then_some(own_stat[0])
+}
+
+/// Whether the tracee's descriptor `fd` is open on a memfd. It has no
+/// instance path, so a deny entry cannot name it. The `/memfd:` link prefix
+/// is checked first so other host filesystems (such as a slow or hung NFS
+/// mount) are never stat'd; the real check is link count 0 on the shared
+/// memfd mount's device recorded at startup. A huge page memfd is on another
+/// device and stays refused, as does anything that cannot be examined.
+fn native_fd_is_memfd(host_pid: usize, fd: u64, memfd_device: Option<u64>) -> bool {
+    let Some(memfd_device) = memfd_device else {
+        return false;
+    };
+    let mut path = [0u8; 64];
+    if native_proc_fd_link(host_pid, fd as u32 as usize, &mut path).is_none() {
+        return false;
+    }
+    let mut prefix = [0u8; 7];
+    let link_len = unsafe {
+        syscall4(
+            ginux_core::SYS_READLINKAT as usize,
+            AT_FDCWD,
+            path.as_ptr() as usize,
+            prefix.as_mut_ptr() as usize,
+            prefix.len(),
+        )
+    };
+    if link_len != prefix.len() as isize || &prefix != b"/memfd:" {
+        return false;
+    }
+    let mut stat = [0u64; 18];
+    let stat_result = unsafe {
+        syscall4(
+            SYS_NEWFSTATAT_HOST,
+            AT_FDCWD,
+            path.as_ptr() as usize,
+            stat.as_mut_ptr() as usize,
+            0,
+        )
+    };
+    stat_result == 0 && stat[2] == 0 && stat[0] == memfd_device
 }
 
 fn native_setid_path_denied(
@@ -14285,26 +14383,9 @@ fn native_link_tracee_fd_into_instance(
     const AT_SYMLINK_FOLLOW: usize = 0x400;
 
     let mut source = [0u8; 96];
-    let mut source_len = 0usize;
-    if native_buffer_append(&mut source, &mut source_len, b"/proc/").is_none()
-        || native_buffer_append_u32(
-            &mut source,
-            &mut source_len,
-            u32::try_from(host_pid).unwrap_or(u32::MAX),
-        )
-        .is_none()
-        || native_buffer_append(&mut source, &mut source_len, b"/fd/").is_none()
-        || native_buffer_append_u32(
-            &mut source,
-            &mut source_len,
-            u32::try_from(source_fd).unwrap_or(u32::MAX),
-        )
-        .is_none()
-        || source_len >= source.len()
-    {
+    if native_proc_fd_link(host_pid, source_fd, &mut source).is_none() {
         return -22;
     }
-    source[source_len] = 0;
 
     let mut instance_path = [0u8; NATIVE_PATH_MAX];
     let Some(instance_path_len) =
@@ -14377,16 +14458,7 @@ fn native_fd_instance_target(host_pid: usize, fd: usize, output: &mut [u8]) -> O
     root_link[root_link_len] = 0;
 
     let mut fd_link = [0u8; 80];
-    let mut fd_link_len = 0usize;
-    native_buffer_append(&mut fd_link, &mut fd_link_len, b"/proc/")?;
-    native_buffer_append_u32(
-        &mut fd_link,
-        &mut fd_link_len,
-        u32::try_from(host_pid).ok()?,
-    )?;
-    native_buffer_append(&mut fd_link, &mut fd_link_len, b"/fd/")?;
-    native_buffer_append_u32(&mut fd_link, &mut fd_link_len, u32::try_from(fd).ok()?)?;
-    fd_link[fd_link_len] = 0;
+    native_proc_fd_link(host_pid, fd, &mut fd_link)?;
 
     let mut root_target = [0u8; NATIVE_PATH_MAX];
     let root_count = unsafe {
