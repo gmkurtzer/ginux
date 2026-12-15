@@ -325,6 +325,27 @@ __asm__(".global native_thread_call\n"
         "pop %r12\n"
         "ret\n");
 
+/* A CLONE_THREAD child that sets *ran to 1 and exits, with the tid cells and
+ * TLS pointer given to clone. */
+long native_thread_flag(word flags, word stack, word ptid, word ctid, word tls,
+                        volatile long *ran);
+__asm__(".global native_thread_flag\n"
+        "native_thread_flag:\n"
+        "push %r12\n"
+        "mov %r9, %r12\n"
+        "mov %rcx, %r10\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "movq $1, (%r12)\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: pop %r12\n"
+        "ret\n");
+
 static volatile long descriptor_mutation_start;
 static volatile long descriptor_mutation_entered;
 static volatile long descriptor_mutation_result = -1000;
@@ -1549,6 +1570,38 @@ long native_fixture_main(const word *stack)
         args.stack_size = 16384;
         print_result("GINUX_FIXTURE: clone3-untraced=",
                      call3(435, (word)&args, sizeof args, 0));
+        return 0;
+    }
+    case ':': {
+        /* A musl pthread_create passes the legacy CLONE_DETACHED bit (0x400000)
+         * in its clone flags; Linux ignores it for clone(2) and refuses it in
+         * clone3 with EINVAL. */
+        static volatile long ran;
+        static volatile int ptid, ctid;
+        static char tls[64];
+        word stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        /* VM|FS|FILES|SIGHAND|SETTLS|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID|DETACHED */
+        long created;
+        ctid = -1;
+        created = native_thread_flag(0x7d0f00, stack + 16384, (word)&ptid, (word)&ctid,
+                                     (word)tls, &ran);
+        while (created > 0 && ctid != 0)
+            call6(202, (word)&ctid, 0 /* FUTEX_WAIT */, (word)ctid, 0, 0, 0);
+        print_result("GINUX_FIXTURE: detached-thread=", created > 0 && ran == 1 && ctid == 0);
+        struct {
+            word flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
+                set_tid, set_tid_size, cgroup;
+        } args = {0};
+        args.flags = 0x400000; /* DETACHED alone: claim admits it, the kernel refuses */
+        args.exit_signal = 17;
+        print_result("GINUX_FIXTURE: detached-clone3=", native_clone_spawn(&args, sizeof args));
+        /* The refused call must leave the clone state usable: a plain clone3
+         * fork still works and its child is reaped. */
+        int status = -1;
+        args.flags = 0;
+        long pid = native_clone_spawn(&args, sizeof args);
+        print_result("GINUX_FIXTURE: clone3-after-refusal=",
+                     pid > 0 && call4(61, pid, (word)&status, 0, 0) == pid && status == 1792);
         return 0;
     }
     case '@': {
