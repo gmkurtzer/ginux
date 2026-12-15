@@ -159,6 +159,19 @@ sys_read = ["/"]
             "GINUX_FIXTURE: pi_word=0", "GINUX_FIXTURE: futex_lock_pi_flags=-1",
             "GINUX_FIXTURE: pi_flags_word=0"] and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
+        # Threads are joined over a futex and never reaped by wait4, so each
+        # finished thread must free its task slot: more threads one after
+        # another than the table holds still run, and a child process stays
+        # waitable. A task killed while its stop is deferred must not have
+        # that stop replayed on its dead pid.
+        code, out = run("^-thread-exit", configured)
+        check("finished threads free their slots", code == 0
+              and "GINUX_FIXTURE: thread-exits=200\n" in out
+              and "GINUX_FIXTURE: thread-exit-child-status=7\n" in out
+              and "GINUX_FIXTURE: deferred-victim-signal=9\n" in out
+              and "GINUX_FIXTURE: deferred-holder-status=0\n" in out
+              and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
         code, out = run("ysinfo")
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("sysinfo is deterministic and private", code == 0 and fixture == [
