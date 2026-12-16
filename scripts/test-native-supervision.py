@@ -248,6 +248,14 @@ sys_read = ["/"]
         check("unsafe clone flags are denied before host effect", code == 0 and fixture == [
             "GINUX_FIXTURE: clone-untraced=-38",
             "GINUX_FIXTURE: clone3-untraced=-38"], code, out)
+        # musl passes the legacy CLONE_DETACHED bit with every thread; the
+        # kernel ignores it in clone and refuses it in clone3.
+        code, out = run(":-detached-thread", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("legacy CLONE_DETACHED thread starts", code == 0 and fixture == [
+            "GINUX_FIXTURE: detached-thread=1",
+            "GINUX_FIXTURE: detached-clone3=-22",
+            "GINUX_FIXTURE: clone3-after-refusal=1"], code, out)
         code, out = run("arguments", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("immutable clone3 arguments and cleanup", code == 0
