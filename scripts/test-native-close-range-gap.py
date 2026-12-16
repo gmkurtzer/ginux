@@ -16,6 +16,7 @@ timing-based race, or replacement runtime is used.
 import ctypes
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sys
@@ -164,8 +165,9 @@ sys_read = ["/"]
                 delivered = 0 if stopped in (signal.SIGTRAP, signal.SIGTRAP | 0x80) else stopped
                 ptrace(24, pid, 0, delivered)
             drain()
-            fixture = [line for line in output.decode(errors="replace").splitlines()
-                       if line.startswith("GINUX_FIXTURE: ")]
+            # The fixture writes each line in one call, but Ginux writes an
+            # audit record in several, so a line can start inside a record.
+            fixture = re.findall(r"GINUX_FIXTURE: [^\n]*", output.decode(errors="replace"))
             expected = ["GINUX_FIXTURE: gap-close-range=0",
                         "GINUX_FIXTURE: gap-dup2=260",
                         "GINUX_FIXTURE: gap-closed=1",

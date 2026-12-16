@@ -468,6 +468,24 @@ static void append_decimal(char *line, word *length, long value)
     while (at < sizeof digits) line[(*length)++] = digits[at++];
 }
 
+/* A CLONE_THREAD child that exits at once. The kernel clears *ctid and wakes
+ * its futex when the thread is gone. */
+long native_thread_exit_spawn(word flags, word stack, volatile int *ctid);
+__asm__(".global native_thread_exit_spawn\n"
+        "native_thread_exit_spawn:\n"
+        "mov %rdx, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: ret\n");
+
 /* GINUX_FIXTURE: FILE-METHOD=UID:GID, or the error the call returned. */
 static void print_owner(const char *file, const char *method, long result,
                         unsigned int uid, unsigned int gid)
@@ -2584,6 +2602,53 @@ long native_fixture_main(const word *stack)
         long reused = call3(2, (word)"/scenario", 0, 0);
         print_result("GINUX_FIXTURE: reused-same-number=", reused == console);
         print_result("GINUX_FIXTURE: write-reused=", call3(1, reused, (word)"K\n", 2));
+        return 0;
+    }
+    case '^': {
+        /* Threads are joined over a futex and never reaped by wait4, so more
+         * of them one after another than the instance has task slots must
+         * still run. A child process stays waitable afterwards. */
+        static volatile int tid_cell;
+        word thread_stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID */
+        const word thread = 0x250f00;
+        long exits = 0;
+        for (int at = 0; at < 200; ++at) {
+            tid_cell = 1;
+            if (native_thread_exit_spawn(thread, thread_stack + 16384, &tid_cell) <= 0) break;
+            /* The cell clears once the kernel has finished with the thread. */
+            while (tid_cell) call6(202, (word)&tid_cell, 0 /* FUTEX_WAIT */, 1, 0, 0, 0);
+            ++exits;
+        }
+        print_result("GINUX_FIXTURE: thread-exits=", exits);
+        int status = 0;
+        long pid = call3(57, 0, 0, 0);
+        if (pid == 0) call3(231, 7, 0, 0);
+        long waited = pid > 0 ? call4(61, pid, (word)&status, 0, 0) : -1;
+        print_result("GINUX_FIXTURE: thread-exit-child-status=",
+                     waited == pid ? (status >> 8) & 0xff : -1);
+        /* A task killed while its stop is deferred must not have that stop
+         * replayed on its dead pid. A blocks in open on a FIFO and holds the
+         * filesystem read lease; B's mkdir is deferred behind it. */
+        static const word pause[2] = {0, 200000000};
+        static int pause_word = 0;
+        call3(133, (word)"/tmp/gate", 0010600, 0);
+        long holder = call3(57, 0, 0, 0);
+        if (holder == 0) call3(231, call3(2, (word)"/tmp/gate", 0, 0) < 0, 0, 0);
+        /* Bounded sleeps stand in for knowing that A is blocked in its open
+         * and B is waiting in its mkdir. */
+        call6(202, (word)&pause_word, 128 /* FUTEX_WAIT_PRIVATE */, 0, (word)pause, 0, 0);
+        long victim = call3(57, 0, 0, 0);
+        if (victim == 0) call3(231, call3(83, (word)"/tmp/deferred", 0755, 0), 0, 0);
+        call6(202, (word)&pause_word, 128, 0, (word)pause, 0, 0);
+        call3(62, victim, 9, 0);
+        waited = call4(61, victim, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: deferred-victim-signal=",
+                     waited == victim ? status & 0x7f : -1);
+        call3(2, (word)"/tmp/gate", 1 /* O_WRONLY */, 0);
+        waited = call4(61, holder, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: deferred-holder-status=",
+                     waited == holder ? (status >> 8) & 0xff : -1);
         return 0;
     }
     default:

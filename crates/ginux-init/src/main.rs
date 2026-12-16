@@ -6279,10 +6279,22 @@ fn supervise_native(
             if processes.exit(task.virtual_id, exit_status).is_err() {
                 native_fail(instance, pid, b"native virtual exit failed");
             }
-            let parent_virtual_pid = processes
+            // A task whose tgid differs from its pid is a thread-group
+            // member. Threads are joined over a futex, never reaped by
+            // `wait4`, so nothing else would ever free its process entry or
+            // task slot. The kernel sends the group's parent no SIGCHLD for
+            // a thread exit either.
+            let thread_exit = processes
                 .view(task.virtual_id)
-                .map(|view| view.parent)
-                .unwrap_or(0);
+                .is_ok_and(|view| view.tgid != view.id.pid);
+            let parent_virtual_pid = if thread_exit {
+                0
+            } else {
+                processes
+                    .view(task.virtual_id)
+                    .map(|view| view.parent)
+                    .unwrap_or(0)
+            };
             pid_map.remove(task.host_pid);
             native_virtual_kernel_clear_owner(&mut virtual_kernel_fds, task.host_pid);
             task.tracing = false;
@@ -6298,7 +6310,17 @@ fn supervise_native(
                 }
                 task.descriptor_barrier = usize::MAX;
             }
-            tasks[task_index] = Some(task);
+            // A stop deferred for this task must never be replayed: not on
+            // the dead task, and not on the next task in its slot.
+            deferred_stops[task_index] = 0;
+            if thread_exit {
+                processes
+                    .reap_thread(task.virtual_id)
+                    .unwrap_or_else(|_| native_fail(instance, pid, b"native thread reap failed"));
+                tasks[task_index] = None;
+            } else {
+                tasks[task_index] = Some(task);
+            }
             if !tasks.iter().flatten().any(|candidate| {
                 candidate.tracing && candidate.descriptor_table == task.descriptor_table
             }) {
