@@ -49,9 +49,36 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-15-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - run: brew install ripgrep
+      # Not `brew install ripgrep`. Homebrew stopped publishing macOS
+      # x86_64 bottles in September 2026, so from ripgrep 16.0.0 that
+      # builds the formula and its dependency chain -- ruby, python, z3,
+      # llvm -- from source. The job then runs past the timeout; it was
+      # four hours into LLVM when it was killed. The released binary is
+      # all the checks need. Pinned and checksummed, and keyed by
+      # architecture so moving this job to an Apple Silicon runner is a
+      # change of `runs-on` alone.
+      - name: Install ripgrep
+        env:
+          RIPGREP_VERSION: 16.0.0
+          RIPGREP_SHA256_X86_64: aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa
+          RIPGREP_SHA256_ARM64: 5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1
+        run: |
+          set -eu
+          case "$(uname -m)" in
+            x86_64) target=x86_64-apple-darwin; sha=$RIPGREP_SHA256_X86_64 ;;
+            arm64)  target=aarch64-apple-darwin; sha=$RIPGREP_SHA256_ARM64 ;;
+            *) echo "no pinned ripgrep for $(uname -m)" >&2; exit 1 ;;
+          esac
+          archive="ripgrep-$RIPGREP_VERSION-$target.tar.gz"
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/BurntSushi/ripgrep/releases/download/$RIPGREP_VERSION/$archive"
+          echo "$sha  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/ripgrep-$RIPGREP_VERSION-$target" >>"$GITHUB_PATH"
+      - run: rg --version
       - run: rustup component add clippy rustfmt
       - run: rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
       - run: make check
@@ -62,6 +89,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - run: rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
