@@ -237,6 +237,8 @@ const INSTANCE_CONSOLE_FD: usize = 241;
 const NATIVE_PROC_FD_LIMIT: usize = 512;
 const NATIVE_SOCKET_FD_LIMIT: usize = 64;
 const NATIVE_SOCKET_OBJECT_LIMIT: usize = 128;
+const NATIVE_DEVICE_FD_LIMIT: usize = 64;
+const NATIVE_DEVICE_OBJECT_LIMIT: usize = 64;
 const NATIVE_VIRTUAL_KERNEL_FD_LIMIT: usize = 256;
 const NATIVE_VIRTUAL_DIRECTORY_LIMIT: usize = 128;
 const VIRTUAL_KERNEL_FD_BASE: i64 = 10_000;
@@ -3608,6 +3610,8 @@ struct NativeSupervisorTask {
     pipe2_address: usize,
     pending_socket_duplicate: i16,
     pending_socket_cloexec: bool,
+    pending_device_duplicate: i16,
+    pending_device_cloexec: bool,
     pending_socket_family: u16,
     pending_socket_type: u8,
     pending_getsockname: usize,
@@ -3779,6 +3783,7 @@ struct NativeDescriptorTable {
     // entries.
     cloexec: [u64; NATIVE_PROC_FD_LIMIT / 64],
     socket_aliases: [NativeSocketAlias; NATIVE_SOCKET_FD_LIMIT],
+    device_aliases: [NativeDeviceAlias; NATIVE_DEVICE_FD_LIMIT],
     // Host PID of the tracee executing a descriptor-table mutation.
     mutation_owner: usize,
 }
@@ -3791,6 +3796,7 @@ const EMPTY_NATIVE_DESCRIPTOR_TABLE: NativeDescriptorTable = NativeDescriptorTab
     pipe_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
     cloexec: [0; NATIVE_PROC_FD_LIMIT / 64],
     socket_aliases: [EMPTY_SOCKET_ALIAS; NATIVE_SOCKET_FD_LIMIT],
+    device_aliases: [EMPTY_DEVICE_ALIAS; NATIVE_DEVICE_FD_LIMIT],
     mutation_owner: 0,
 };
 
@@ -3971,6 +3977,54 @@ const EMPTY_SOCKET_OBJECT: NativeSocketObject = NativeSocketObject {
 };
 
 const EMPTY_SOCKET_ALIAS: NativeSocketAlias = NativeSocketAlias {
+    fd: -1,
+    object: 0,
+    close_on_exec: false,
+};
+
+/// A descriptor the device tree installed, as something the supervisor can
+/// still account for after it is installed.
+///
+/// A device descriptor is the one kind this runtime manufactures itself:
+/// the supervisor opens the host device in its own process and installs the
+/// result with `SECCOMP_IOCTL_NOTIF_ADDFD`, so unlike a socket there is no
+/// syscall exit at which the tracee's own call produced it. Without an
+/// object behind it the descriptor would leave the model the moment it was
+/// installed, and nothing could say afterwards which node it names, what
+/// the contract admitted it for, or whether it is still live.
+///
+/// `node` indexes [`VIRTUAL_DEVICES`]. `read` and `write` are the access the
+/// contract admitted when the open was judged, carried on the object so a
+/// later decision does not have to re-derive it from a path. `generation`
+/// is the descriptor table's at the time of install, which distinguishes a
+/// descriptor from a later one that reuses its number.
+#[derive(Clone, Copy)]
+struct NativeDeviceObject {
+    in_use: bool,
+    references: u16,
+    node: u8,
+    read: bool,
+    write: bool,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct NativeDeviceAlias {
+    fd: i64,
+    object: u16,
+    close_on_exec: bool,
+}
+
+const EMPTY_DEVICE_OBJECT: NativeDeviceObject = NativeDeviceObject {
+    in_use: false,
+    references: 0,
+    node: 0,
+    read: false,
+    write: false,
+    generation: 0,
+};
+
+const EMPTY_DEVICE_ALIAS: NativeDeviceAlias = NativeDeviceAlias {
     fd: -1,
     object: 0,
     close_on_exec: false,
@@ -6789,6 +6843,7 @@ fn supervise_native(
     let mut virtual_kernel_fds = [EMPTY_VIRTUAL_KERNEL_FD; NATIVE_VIRTUAL_KERNEL_FD_LIMIT];
     let mut virtual_kernel_state = NativeVirtualKernelState::new();
     let mut socket_objects = [EMPTY_SOCKET_OBJECT; NATIVE_SOCKET_OBJECT_LIMIT];
+    let mut device_objects = [EMPTY_DEVICE_OBJECT; NATIVE_DEVICE_OBJECT_LIMIT];
     let mut pending_child_stops = [0usize; 16];
     let mut peak_managed_tasks = 1usize;
     let mut yield_broker_pid = 0usize;
@@ -6810,6 +6865,7 @@ fn supervise_native(
         pipe_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
         cloexec: [0; NATIVE_PROC_FD_LIMIT / 64],
         socket_aliases: [EMPTY_SOCKET_ALIAS; NATIVE_SOCKET_FD_LIMIT],
+        device_aliases: [EMPTY_DEVICE_ALIAS; NATIVE_DEVICE_FD_LIMIT],
         mutation_owner: 0,
     };
     let mut next_descriptor_generation = 2u64;
@@ -6846,6 +6902,8 @@ fn supervise_native(
         pipe2_address: 0,
         pending_socket_duplicate: 0,
         pending_socket_cloexec: false,
+        pending_device_duplicate: 0,
+        pending_device_cloexec: false,
         pending_socket_family: 0,
         pending_socket_type: 0,
         pending_getsockname: 0,
@@ -7020,6 +7078,10 @@ fn supervise_native(
                     &descriptor_tables[task.descriptor_table],
                     &mut socket_objects,
                 );
+                native_device_release_table(
+                    &descriptor_tables[task.descriptor_table],
+                    &mut device_objects,
+                );
                 descriptor_tables[task.descriptor_table] = EMPTY_NATIVE_DESCRIPTOR_TABLE;
             }
             // Linux may report the parent's SIGCHLD delivery stop before the
@@ -7154,6 +7216,10 @@ fn supervise_native(
                     .unwrap_or_else(|| {
                         native_fail(instance, pid, b"native socket reference overflow")
                     });
+                native_device_retain_table(&descriptor_tables[table], &mut device_objects)
+                    .unwrap_or_else(|| {
+                        native_fail(instance, pid, b"native device reference overflow")
+                    });
                 descriptor_tables[table].in_use = true;
                 descriptor_tables[table].generation = next_descriptor_generation;
                 next_descriptor_generation = next_descriptor_generation
@@ -7201,6 +7267,8 @@ fn supervise_native(
                 pipe2_address: 0,
                 pending_socket_duplicate: 0,
                 pending_socket_cloexec: false,
+                pending_device_duplicate: 0,
+                pending_device_cloexec: false,
                 pending_socket_family: 0,
                 pending_socket_type: 0,
                 pending_getsockname: 0,
@@ -7311,6 +7379,10 @@ fn supervise_native(
                     .unwrap_or_else(|| {
                         native_fail(instance, pid, b"native socket reference overflow")
                     });
+                native_device_retain_table(&descriptor_tables[table], &mut device_objects)
+                    .unwrap_or_else(|| {
+                        native_fail(instance, pid, b"native device reference overflow")
+                    });
                 descriptor_tables[table].in_use = true;
                 descriptor_tables[table].generation = next_descriptor_generation;
                 next_descriptor_generation = next_descriptor_generation
@@ -7323,6 +7395,7 @@ fn supervise_native(
             }
             let table = &mut descriptor_tables[task.descriptor_table];
             native_socket_exec(table, &mut socket_objects);
+            native_device_exec(table, &mut device_objects);
             let latest_open = native_fd_contains(&table.console_fds, table.console_fd as usize);
             for (console, cloexec) in table.console_fds.iter_mut().zip(table.cloexec) {
                 *console &= !cloexec;
@@ -8319,6 +8392,27 @@ fn supervise_native(
                 task.pending_socket_duplicate = 0;
                 task.pending_socket_cloexec = false;
             }
+            if task.pending_device_duplicate != 0 {
+                if registers.rax as i64 >= 0 {
+                    let object = (task.pending_device_duplicate > 0)
+                        .then_some((task.pending_device_duplicate - 1) as usize);
+                    native_device_remove_alias(table, &mut device_objects, registers.rax);
+                    if let Some(object) = object {
+                        native_device_insert_alias(
+                            table,
+                            &mut device_objects,
+                            registers.rax,
+                            object,
+                            task.pending_device_cloexec,
+                        )
+                        .unwrap_or_else(|| {
+                            native_fail(instance, pid, b"native device alias table full")
+                        });
+                    }
+                }
+                task.pending_device_duplicate = 0;
+                task.pending_device_cloexec = false;
+            }
             // fcntl F_SETFD and ioctl FIOCLEX/FIONCLEX set the flag too. The
             // kernel reads descriptors and commands as 32-bit values.
             const FIONCLEX: u32 = 0x5450;
@@ -8337,6 +8431,7 @@ fn supervise_native(
             {
                 native_fd_assign(&mut table.cloexec, registers.rdi as u32 as usize, cloexec);
                 native_socket_set_cloexec(table, registers.rdi, cloexec);
+                native_device_set_cloexec(table, registers.rdi, cloexec);
             }
             // A duplicate is not a pipe2 descriptor, and dup2 and dup3 over a
             // pipe end replace it; dup2 onto itself changes nothing. Emulated
@@ -8532,6 +8627,7 @@ fn supervise_native(
                     native_fd_clear(&mut table.console_fds, registers.rdi as u32 as usize);
                     native_fd_clear(&mut table.pipe_fds, registers.rdi as u32 as usize);
                     native_socket_remove_alias(table, &mut socket_objects, registers.rdi);
+                    native_device_remove_alias(table, &mut device_objects, registers.rdi);
                 }
             }
             if task.syscall == 49 && registers.rax as i64 == 0 {
@@ -8629,6 +8725,13 @@ fn supervise_native(
                         .unwrap_or_else(|| {
                             native_fail(instance, pid, b"native socket reference overflow")
                         });
+                        native_device_retain_table(
+                            &descriptor_tables[new_table],
+                            &mut device_objects,
+                        )
+                        .unwrap_or_else(|| {
+                            native_fail(instance, pid, b"native device reference overflow")
+                        });
                         descriptor_tables[new_table].in_use = true;
                         descriptor_tables[new_table].generation = next_descriptor_generation;
                         next_descriptor_generation = next_descriptor_generation
@@ -8648,6 +8751,13 @@ fn supervise_native(
                 native_socket_close_range(
                     table,
                     &mut socket_objects,
+                    first as u32,
+                    last as u32,
+                    ran_flags & CLOSE_RANGE_CLOEXEC != 0,
+                );
+                native_device_close_range(
+                    table,
+                    &mut device_objects,
                     first as u32,
                     last as u32,
                     ran_flags & CLOSE_RANGE_CLOEXEC != 0,
@@ -8895,6 +9005,8 @@ fn supervise_native(
                 continue;
             }
             write_all(b" action=emulate surface=virtual-device result=pending\n");
+            let device_read = wants_read;
+            let device_write = wants_write;
             device_nonce = device_nonce.wrapping_add(0x9e37_79b9_7f4a_7c15);
             registers.orig_rax = u64::from(crate::supervisor::SYS_GINUX_DEVICE_TRAMPOLINE);
             registers.rdi = index as u64;
@@ -8910,6 +9022,7 @@ fn supervise_native(
                 native_killed_or_fail_device(instance, pid, host_pid);
                 continue;
             }
+            let mut device_object = usize::MAX;
             match native_serve_device(device_listener as usize, host_pid, device_nonce) {
                 Ok(result) => {
                     // A terminal descriptor carries authority the plain
@@ -8918,6 +9031,28 @@ fn supervise_native(
                     // rather than reaching the host pseudo-terminal. The
                     // open completed inside the notification, so there is no
                     // syscall exit to record it at -- it is recorded here.
+                    // The descriptor the tree just installed becomes an
+                    // object the supervisor can account for: which node it
+                    // names, what the contract admitted it for, and the
+                    // table generation it belongs to. A socket is recorded
+                    // at the syscall exit that produced it; this open
+                    // completed inside the notification, so there is no
+                    // such exit and it is recorded here instead.
+                    if result >= 0 {
+                        let table = &mut descriptor_tables[device_table];
+                        device_object = native_device_allocate(
+                            table,
+                            &mut device_objects,
+                            result as u64,
+                            index,
+                            device_read,
+                            device_write,
+                            flags & O_CLOEXEC != 0,
+                        )
+                        .unwrap_or_else(|| {
+                            native_fail(instance, pid, b"native device object table full")
+                        });
+                    }
                     if result >= 0 && index >= FIRST_TERMINAL_NODE {
                         let table = &mut descriptor_tables[device_table];
                         table.console_fd = result;
@@ -8940,6 +9075,18 @@ fn supervise_native(
                     write_all(contract.digest());
                     write_all(b" phase=exit result=");
                     write_i64(result);
+                    write_all(b" device-object=");
+                    write_u64(device_object as u64);
+                    // The object's own generation, taken when it was
+                    // installed: a later unshare moves the descriptor to a
+                    // table of a different generation, and the object is
+                    // what says which one it came from.
+                    write_all(b" device-generation=");
+                    write_u64(
+                        device_objects
+                            .get(device_object)
+                            .map_or(0, |object| object.generation),
+                    );
                     write_all(b"\n");
                 }
                 Err(reason) => native_fail(instance, pid, reason.as_bytes()),
@@ -9853,6 +10000,13 @@ fn supervise_native(
         // reuse exactly like the underlying Linux file description.
         let descriptor_table = &descriptor_tables[task.descriptor_table];
         let on_console = native_fd_contains(&descriptor_table.console_fds, registers.rdi as usize);
+        // Which tree node a descriptor-taking call touches, and what the
+        // contract admitted that descriptor for. Recorded, not yet enforced:
+        // reads and writes of a device remain governed only for the console,
+        // as they are without this table. What changes is that the evidence
+        // now names the object, so a later decision has something to act on.
+        let device_descriptor =
+            native_device_rights(descriptor_table, &device_objects, registers.rdi);
         let semantic_operation = if mode == 3 && syscall == 257 {
             if tracee_string_starts_with(host_pid, registers.rsi as usize, b"/proc") {
                 Some("proc.process.read")
@@ -10225,6 +10379,17 @@ fn supervise_native(
         } else {
             false
         };
+        if let Some((node, read, write)) = device_descriptor {
+            write_all(b" device-node=");
+            write_all(virtual_device_path(VIRTUAL_DEVICES[node].path));
+            write_all(b" device-rights=");
+            write_all(match (read, write) {
+                (true, true) => b"rw".as_slice(),
+                (true, false) => b"r",
+                (false, true) => b"w",
+                (false, false) => b"none",
+            });
+        }
         write_all(b" action=");
         match decision.action {
             Action::Mediate if syscall == 99 => {
@@ -12163,6 +12328,12 @@ fn supervise_native(
                 )
                 .map_or(-1, |object| object as i16 + 1);
                 task.pending_socket_cloexec = false;
+                task.pending_device_duplicate = native_device_object_index(
+                    &descriptor_tables[task.descriptor_table],
+                    registers.rdi,
+                )
+                .map_or(-1, |object| object as i16 + 1);
+                task.pending_device_cloexec = false;
                 task.pending_console_duplicate = if native_fd_contains(
                     &descriptor_tables[task.descriptor_table].console_fds,
                     registers.rdi as u32 as usize,
@@ -12185,6 +12356,12 @@ fn supervise_native(
                 )
                 .map_or(-1, |object| object as i16 + 1);
                 task.pending_socket_cloexec = registers.rdx & O_CLOEXEC != 0;
+                task.pending_device_duplicate = native_device_object_index(
+                    &descriptor_tables[task.descriptor_table],
+                    registers.rdi,
+                )
+                .map_or(-1, |object| object as i16 + 1);
+                task.pending_device_cloexec = registers.rdx & O_CLOEXEC != 0;
                 task.pending_console_duplicate = if native_fd_contains(
                     &descriptor_tables[task.descriptor_table].console_fds,
                     registers.rdi as u32 as usize,
@@ -12225,6 +12402,16 @@ fn supervise_native(
                     .map_or(-1, |object| object as i16 + 1)
                 };
                 task.pending_socket_cloexec = false;
+                task.pending_device_duplicate = if registers.rdi as u32 == registers.rsi as u32 {
+                    0
+                } else {
+                    native_device_object_index(
+                        &descriptor_tables[task.descriptor_table],
+                        registers.rdi,
+                    )
+                    .map_or(-1, |object| object as i16 + 1)
+                };
+                task.pending_device_cloexec = false;
                 task.pending_console_duplicate = if registers.rdi as u32 == registers.rsi as u32 {
                     0
                 } else if native_fd_contains(
@@ -12253,6 +12440,12 @@ fn supervise_native(
                 )
                 .map_or(-1, |object| object as i16 + 1);
                 task.pending_socket_cloexec = registers.rsi as u32 as u64 == F_DUPFD_CLOEXEC;
+                task.pending_device_duplicate = native_device_object_index(
+                    &descriptor_tables[task.descriptor_table],
+                    registers.rdi,
+                )
+                .map_or(-1, |object| object as i16 + 1);
+                task.pending_device_cloexec = registers.rsi as u32 as u64 == F_DUPFD_CLOEXEC;
                 task.pending_console_duplicate = if native_fd_contains(
                     &descriptor_tables[task.descriptor_table].console_fds,
                     registers.rdi as u32 as usize,
@@ -13622,6 +13815,190 @@ fn native_socket_close_range(
             } else {
                 table.socket_aliases[index] = EMPTY_SOCKET_ALIAS;
                 native_socket_release(objects, alias.object as usize);
+            }
+        }
+    }
+}
+
+/// The device object a descriptor names, if the tree installed it.
+fn native_device_object_index(table: &NativeDescriptorTable, fd: u64) -> Option<usize> {
+    table
+        .device_aliases
+        .iter()
+        .find(|alias| alias.fd == fd as u32 as i64)
+        .map(|alias| alias.object as usize)
+}
+
+/// The node a descriptor names and the access the contract admitted for it.
+fn native_device_rights(
+    table: &NativeDescriptorTable,
+    objects: &[NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+    fd: u64,
+) -> Option<(usize, bool, bool)> {
+    native_device_object_index(table, fd)
+        .and_then(|object| objects.get(object))
+        .filter(|object| object.in_use)
+        .map(|object| (object.node as usize, object.read, object.write))
+}
+
+fn native_device_retain(
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+    object: usize,
+) -> Option<()> {
+    let device = objects.get_mut(object)?;
+    if !device.in_use {
+        return None;
+    }
+    device.references = device.references.checked_add(1)?;
+    Some(())
+}
+
+fn native_device_release(
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+    object: usize,
+) {
+    let Some(device) = objects.get_mut(object).filter(|device| device.in_use) else {
+        return;
+    };
+    if device.references > 1 {
+        device.references -= 1;
+    } else {
+        *device = EMPTY_DEVICE_OBJECT;
+    }
+}
+
+fn native_device_remove_alias(
+    table: &mut NativeDescriptorTable,
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+    fd: u64,
+) {
+    if let Some(slot) = table
+        .device_aliases
+        .iter_mut()
+        .find(|alias| alias.fd == fd as u32 as i64)
+    {
+        let object = slot.object as usize;
+        *slot = EMPTY_DEVICE_ALIAS;
+        native_device_release(objects, object);
+    }
+}
+
+fn native_device_insert_alias(
+    table: &mut NativeDescriptorTable,
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+    fd: u64,
+    object: usize,
+    close_on_exec: bool,
+) -> Option<()> {
+    native_device_remove_alias(table, objects, fd);
+    let slot = table.device_aliases.iter_mut().find(|alias| alias.fd < 0)?;
+    native_device_retain(objects, object)?;
+    *slot = NativeDeviceAlias {
+        fd: fd as u32 as i64,
+        object: u16::try_from(object).ok()?,
+        close_on_exec,
+    };
+    Some(())
+}
+
+/// Record a descriptor the tree has just installed.
+fn native_device_allocate(
+    table: &mut NativeDescriptorTable,
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+    fd: u64,
+    node: usize,
+    read: bool,
+    write: bool,
+    close_on_exec: bool,
+) -> Option<usize> {
+    let object = objects.iter().position(|object| !object.in_use)?;
+    objects[object] = NativeDeviceObject {
+        in_use: true,
+        references: 0,
+        node: u8::try_from(node).ok()?,
+        read,
+        write,
+        generation: table.generation,
+    };
+    if native_device_insert_alias(table, objects, fd, object, close_on_exec).is_none() {
+        objects[object] = EMPTY_DEVICE_OBJECT;
+        return None;
+    }
+    Some(object)
+}
+
+fn native_device_retain_table(
+    table: &NativeDescriptorTable,
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+) -> Option<()> {
+    for (retained, alias) in table
+        .device_aliases
+        .iter()
+        .filter(|alias| alias.fd >= 0)
+        .enumerate()
+    {
+        if native_device_retain(objects, alias.object as usize).is_none() {
+            for rollback in table
+                .device_aliases
+                .iter()
+                .filter(|alias| alias.fd >= 0)
+                .take(retained)
+            {
+                native_device_release(objects, rollback.object as usize);
+            }
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn native_device_release_table(
+    table: &NativeDescriptorTable,
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+) {
+    for alias in table.device_aliases.iter().filter(|alias| alias.fd >= 0) {
+        native_device_release(objects, alias.object as usize);
+    }
+}
+
+fn native_device_set_cloexec(table: &mut NativeDescriptorTable, fd: u64, close_on_exec: bool) {
+    if let Some(alias) = table
+        .device_aliases
+        .iter_mut()
+        .find(|alias| alias.fd == fd as u32 as i64)
+    {
+        alias.close_on_exec = close_on_exec;
+    }
+}
+
+fn native_device_exec(
+    table: &mut NativeDescriptorTable,
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+) {
+    for index in 0..table.device_aliases.len() {
+        if table.device_aliases[index].fd >= 0 && table.device_aliases[index].close_on_exec {
+            let object = table.device_aliases[index].object as usize;
+            table.device_aliases[index] = EMPTY_DEVICE_ALIAS;
+            native_device_release(objects, object);
+        }
+    }
+}
+
+fn native_device_close_range(
+    table: &mut NativeDescriptorTable,
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+    first: u32,
+    last: u32,
+    close_on_exec: bool,
+) {
+    for index in 0..table.device_aliases.len() {
+        let alias = table.device_aliases[index];
+        if alias.fd >= i64::from(first) && alias.fd <= i64::from(last) {
+            if close_on_exec {
+                table.device_aliases[index].close_on_exec = true;
+            } else {
+                table.device_aliases[index] = EMPTY_DEVICE_ALIAS;
+                native_device_release(objects, alias.object as usize);
             }
         }
     }
