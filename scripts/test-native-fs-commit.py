@@ -126,6 +126,17 @@ create = ["/"]
 
             proc.stdin.write(b"2")
 
+            # The first part's FIFO writer also blocks in open, so wait for
+            # the fixture to reap all three of its children before looking
+            # for the second reader.
+            def first_part_reaped():
+                for key, _ in selector.select(timeout=0):
+                    chunk = os.read(key.fd, 65536)
+                    output.extend(chunk)
+                return b"GINUX_FIXTURE: fs-commit-object-moved-after=" in output
+
+            wait_until("first part results", first_part_reaped)
+
             # The fixture now starts a second blocked reader. Release its
             # conflicting rename, prove that writer is stopped, then kill the
             # exact reader task. Task-death cleanup must release its lease and
