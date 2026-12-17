@@ -129,6 +129,30 @@ static void sigchld_handler(int signal)
     call3(1, sigchld_pipe, (word)"c", 1);
 }
 
+/* Wait in userspace, with no syscall, until *cell leaves its initial value.
+ * The bound is a few seconds, so a broken supervisor fails the check. */
+static void wait_for_cell(volatile long *cell, long initial)
+{
+    for (long spins = 0; *cell == initial && spins < 100000000; ++spins)
+        __asm__ volatile("pause");
+}
+
+/* Wait until the kernel has cleared a CLONE_CHILD_CLEARTID cell: the thread is
+ * then gone, and nothing of it is left to be caught in a stop at exit. */
+static void join_thread(volatile int *ctid)
+{
+    for (long spins = 0; *ctid != 0 && spins < 100000000; ++spins)
+        __asm__ volatile("pause");
+}
+
+static volatile long thread_sigchld_tid;
+
+static void thread_sigchld_handler(int signal)
+{
+    (void)signal;
+    thread_sigchld_tid = call3(186, 0, 0, 0);
+}
+
 static volatile int restart_signals;
 
 void sigchld_restorer(void);
@@ -322,6 +346,108 @@ __asm__(".global native_thread_call\n"
         "1: pop %r15\n"
         "pop %r14\n"
         "pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
+/* A CLONE_THREAD child that stores the result of wait4(pid, status, 0, 0) in
+ * *result and exits. Unlike native_thread_call it takes the child tid cell
+ * that CLONE_CHILD_CLEARTID needs. */
+long native_thread_wait4(word flags, word stack, word pid, volatile int *status,
+                         volatile long *result, volatile int *ctid);
+__asm__(".global native_thread_wait4\n"
+        "native_thread_wait4:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "push %r14\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r13\n"
+        "mov %r8, %r14\n"
+        "mov %r9, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov $61, %eax\n"
+        "mov %r12, %rdi\n"
+        "mov %r13, %rsi\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "syscall\n"
+        "mov %rax, (%r14)\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: pop %r14\n"
+        "pop %r13\n"
+        "pop %r12\n"
+        "ret\n");
+
+/* A CLONE_THREAD child that forks, stores the new process's id in *result and
+ * exits. The forked process exits with status 7. */
+long native_thread_fork(word flags, word stack, volatile long *result, volatile int *ctid);
+__asm__(".global native_thread_fork\n"
+        "native_thread_fork:\n"
+        "push %r12\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "mov $17, %edi\n"
+        "xor %esi, %esi\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov $7, %edi\n"
+        "mov $231, %eax\n"
+        "syscall\n"
+        "ud2\n"
+        "1: mov %rax, (%r12)\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r12\n"
+        "ret\n");
+
+/* A CLONE_THREAD child that stores its tid in *tid, then spins in userspace
+ * until *stop is nonzero and exits. */
+long native_thread_idle(word flags, word stack, volatile long *tid, volatile long *stop,
+                        volatile int *ctid);
+__asm__(".global native_thread_idle\n"
+        "native_thread_idle:\n"
+        "push %r12\n"
+        "push %r13\n"
+        "mov %rdx, %r12\n"
+        "mov %rcx, %r13\n"
+        "mov %r8, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 2f\n"
+        "mov $186, %eax\n"
+        "syscall\n"
+        "mov %rax, (%r12)\n"
+        "1: pause\n"
+        "cmpq $0, (%r13)\n"
+        "je 1b\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "2: pop %r13\n"
         "pop %r12\n"
         "ret\n");
 
@@ -1620,6 +1746,75 @@ long native_fixture_main(const word *stack)
         long pid = native_clone_spawn(&args, sizeof args);
         print_result("GINUX_FIXTURE: clone3-after-refusal=",
                      pid > 0 && call4(61, pid, (word)&status, 0, 0) == pid && status == 1792);
+        return 0;
+    }
+    case '<': {
+        /* A child belongs to the process, so any thread of it may wait for
+         * the child, whichever thread created it. */
+        /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID. Every thread gets a join
+         * cell, so none is still running when the scenario ends. */
+        const word thread = 0x250f00;
+        volatile int joined = 1;
+        volatile long result = -1000;
+        volatile int status = -1;
+        long pid = call3(57, 0, 0, 0);
+        if (pid == 0) call3(231, 7, 0, 0);
+        /* A second thread waits for the main thread's child by pid. */
+        word stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        if (pid > 0 && native_thread_wait4(thread, stack + 16384, pid, &status, &result,
+                                           &joined) > 0) {
+            wait_for_cell(&result, -1000);
+            join_thread(&joined);
+        }
+        print_result("GINUX_FIXTURE: thread-waits-main-child=", result == pid && status == 1792);
+        /* The main thread waits for a child a second thread created. */
+        result = -1000;
+        status = -1;
+        stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        joined = 1;
+        if (native_thread_fork(thread, stack + 16384, &result, &joined) > 0) {
+            wait_for_cell(&result, -1000);
+            join_thread(&joined);
+        }
+        print_result("GINUX_FIXTURE: main-waits-thread-child=",
+                     result > 0 && call4(61, result, (word)&status, 0, 0) == result
+                         && status == 1792);
+        /* A process that is no child of this one is still ECHILD. */
+        result = -1000;
+        stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        joined = 1;
+        if (native_thread_wait4(thread, stack + 16384, call3(39, 0, 0, 0), 0, &result,
+                                &joined) > 0) {
+            wait_for_cell(&result, -1000);
+            join_thread(&joined);
+        }
+        print_result("GINUX_FIXTURE: thread-waits-non-child=", result);
+        /* SIGCHLD belongs to the process. With the main thread blocking it,
+         * the kernel can only deliver it to the second thread, whose handler
+         * must run. */
+        struct kernel_sigaction {
+            word handler, flags, restorer, mask;
+        } action = {(word)thread_sigchld_handler, 0x04000000 /* SA_RESTORER */,
+                    (word)sigchld_restorer, 0};
+        const word sigchld_set = 1 << 16;
+        volatile long thread_tid = 0, stop = 0;
+        int child_status = -1;
+        stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        if (call4(13, 17, (word)&action, 0, 8) != 0) return 82;
+        joined = 1;
+        if (native_thread_idle(thread, stack + 16384, &thread_tid, &stop, &joined) <= 0)
+            return 83;
+        wait_for_cell(&thread_tid, 0);
+        if (thread_tid == 0 || call4(14, 0 /* SIG_BLOCK */, (word)&sigchld_set, 0, 8) != 0)
+            return 84;
+        pid = call3(57, 0, 0, 0);
+        if (pid == 0) call3(231, 7, 0, 0);
+        wait_for_cell(&thread_sigchld_tid, 0);
+        print_result("GINUX_FIXTURE: thread-gets-sigchld=",
+                     pid > 0 && thread_sigchld_tid == thread_tid);
+        if (pid > 0) call4(61, pid, (word)&child_status, 0, 0);
+        stop = 1;
+        join_thread(&joined);
         return 0;
     }
     case '@': {

@@ -6681,7 +6681,7 @@ fn supervise_native(
             task.clone_call.sigchld |= tasks.iter().flatten().any(|candidate| {
                 !candidate.tracing
                     && processes.view(candidate.virtual_id).is_ok_and(|view| {
-                        view.parent == task.virtual_id.pid
+                        view.parent == native_task_process(&processes, task.virtual_id)
                             && matches!(view.state, TaskState::Exited(_) | TaskState::Signaled(_))
                     })
             });
@@ -6700,7 +6700,7 @@ fn supervise_native(
             let reportable_child = tasks.iter().flatten().any(|candidate| {
                 !candidate.tracing
                     && processes.view(candidate.virtual_id).is_ok_and(|view| {
-                        view.parent == task.virtual_id.pid
+                        view.parent == native_task_process(&processes, task.virtual_id)
                             && matches!(view.state, TaskState::Exited(_) | TaskState::Signaled(_))
                     })
             });
@@ -11991,9 +11991,9 @@ fn supervise_native(
                         let selected = selector as u32;
                         let target = tasks.iter().flatten().find(|candidate| {
                             candidate.virtual_id.pid == selected
-                                && processes
-                                    .view(candidate.virtual_id)
-                                    .is_ok_and(|view| view.parent == task.virtual_id.pid)
+                                && processes.view(candidate.virtual_id).is_ok_and(|view| {
+                                    view.parent == native_task_process(&processes, task.virtual_id)
+                                })
                         });
                         let Some(target) = target else {
                             write_all(b"mediate surface=task-wait result=-");
@@ -12730,6 +12730,17 @@ fn native_sockaddr_with_source(word: u64, source: [u8; 4]) -> u64 {
     value |= u64::from(source[2]) << 48;
     value |= u64::from(source[3]) << 56;
     value
+}
+
+/// The process a task belongs to. A child's parent is recorded as the
+/// creating task's process, and Linux lets any thread of that process wait
+/// for it, so comparisons use this and not the waiting task's own pid, which
+/// equals the process id only for the thread-group leader.
+fn native_task_process(processes: &ProcessTable<128>, virtual_id: TaskId) -> u32 {
+    processes
+        .view(virtual_id)
+        .map(|view| view.tgid)
+        .unwrap_or(virtual_id.pid)
 }
 
 fn native_fail(instance: &mut Instance, pid: usize, reason: &[u8]) -> ! {

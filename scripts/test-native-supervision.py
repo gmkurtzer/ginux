@@ -269,6 +269,15 @@ sys_read = ["/"]
             "GINUX_FIXTURE: detached-thread=1",
             "GINUX_FIXTURE: detached-clone3=-22",
             "GINUX_FIXTURE: clone3-after-refusal=1"], code, out)
+        # A child belongs to the process: a thread that is not the group
+        # leader waits for the leader's child, and the leader for the thread's.
+        code, out = run("<-thread-wait", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("any thread of a process waits for its children", code == 0 and fixture == [
+            "GINUX_FIXTURE: thread-waits-main-child=1",
+            "GINUX_FIXTURE: main-waits-thread-child=1",
+            "GINUX_FIXTURE: thread-waits-non-child=-10",
+            "GINUX_FIXTURE: thread-gets-sigchld=1"], code, out)
         code, out = run("arguments", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("immutable clone3 arguments and cleanup", code == 0
