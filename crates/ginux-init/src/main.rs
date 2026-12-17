@@ -2246,6 +2246,28 @@ fn killed_or_fail(
     }
 }
 
+/// Fail the instance for a ptrace request on the handled stop of the balanced
+/// supervisor's task `host_pid` unless [`tracee_killed`] finds the task killed
+/// out of that stop. A sibling's fatal signal or `exit_group` SIGKILLs a task
+/// while it still sits in the stop being handled, and every later request on
+/// it then fails. Such a failure is no supervision loss: the killed task can
+/// run neither workload code nor its pending syscall, and its death report
+/// follows. Returns only for such a killed task; the caller stores the task
+/// back and resumes the wait loop. Any other failure fails the instance, so
+/// adding a `continue` after this call changes behavior only for a task that
+/// is already dead.
+///
+/// This is the balanced-backend counterpart of [`killed_or_fail`], which
+/// serves the process-native loop and its own task table.
+fn native_killed_or_fail(instance: &mut Instance, pid: usize, host_pid: usize, reason: &[u8]) {
+    if !tracee_killed(host_pid) {
+        native_fail(instance, pid, reason);
+    }
+    write_all(b"GINUX_NATIVE: killed-in-stop host-pid=");
+    write_u64(host_pid as u64);
+    write_all(b"\n");
+}
+
 /// Whether a signal that is not blocked and whose default action terminates
 /// the task is queued for the stopped host task, privately or for its whole
 /// thread group. A blocked signal stays queued without interrupting the wait,
@@ -6203,6 +6225,18 @@ fn supervise_native(
     });
     let memfd_device = native_probe_memfd_device();
     loop {
+        // Every stop's handling finishes its audit record before it goes
+        // back to waiting, because the record's newline releases the audit
+        // lock the brokers share. The only exception is a task killed out of
+        // its stop mid-record (native_killed_or_fail): finish that record
+        // here rather than hold the lock across the wait, where the next
+        // record would wait for it forever. A record dropped by the audit
+        // budget holds no lock, but its newline still ends the suppression,
+        // which would otherwise swallow the next stop's network and policy
+        // audit lines.
+        if audit_locked.get() || suppress_audit_record.get() {
+            write_all(b" result=killed-in-stop\n");
+        }
         let deferred_ready = |slot: usize, status: &i32| {
             if *status == 0 {
                 return false;
@@ -6484,6 +6518,11 @@ fn supervise_native(
                 task.clone_call.flags() & crate::process_hooks::CLONE_FILES != 0
             } else {
                 let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
+                // Stays fatal even for a killed parent, like the event read
+                // above: the child is already in the virtual process table,
+                // the PID map and the virtual kernel, and holds a lifetime
+                // pin, but has no task slot yet. A forked child outlives its
+                // parent's SIGKILL, and nothing would ever register it.
                 if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
                     native_fail(instance, pid, b"native child creation read failed");
                 }
@@ -6583,13 +6622,27 @@ fn supervise_native(
             if let Some(pending_slot) = pending_child_slot {
                 pending_child_stops[pending_slot] = 0;
                 let _ = ptrace(PTRACE_SETOPTIONS, child_host_pid, 0, options);
+                // These requests are on the new child, which a group kill or
+                // its own fatal signal can end while the parent's event stop
+                // is in hand. A killed child only drops its own setup: its
+                // death report follows, and the parent's stop goes on.
                 if let Some(child) = tasks[child_slot].as_mut() {
-                    native_clone_start_child(child).unwrap_or_else(|| {
-                        native_fail(instance, pid, b"native child clone cleanup failed")
-                    });
+                    if native_clone_start_child(child).is_none() {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            child_host_pid,
+                            b"native child clone cleanup failed",
+                        );
+                    }
                 }
                 if ptrace(PTRACE_CONT, child_host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"pending native child resume failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        child_host_pid,
+                        b"pending native child resume failed",
+                    );
                 }
             }
             // Translate the host child ID at the parent's syscall-exit stop.
@@ -6601,7 +6654,12 @@ fn supervise_native(
             task.override_result = child_virtual.pid as i64;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native parent resume after child failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native parent resume after child failed",
+                );
             }
             continue;
         }
@@ -6688,7 +6746,7 @@ fn supervise_native(
             }
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native resume after exec failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native resume after exec failed");
             }
             continue;
         }
@@ -6706,13 +6764,25 @@ fn supervise_native(
                 native_fail(instance, pid, b"unexpected native trace stop");
             }
             task.initial_stop_pending = false;
-            native_clone_start_child(&mut task).unwrap_or_else(|| {
-                native_fail(instance, pid, b"native child clone cleanup failed")
-            });
+            if native_clone_start_child(&mut task).is_none() {
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native child clone cleanup failed",
+                );
+                tasks[task_index] = Some(task);
+                continue;
+            }
             tasks[task_index] = Some(task);
             let _ = ptrace(PTRACE_SETOPTIONS, host_pid, 0, options);
             if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native child initial resume failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native child initial resume failed",
+                );
             }
             continue;
         }
@@ -6731,7 +6801,12 @@ fn supervise_native(
             };
             tasks[task_index] = Some(task);
             if ptrace(request, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native clone signal deferral failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native clone signal deferral failed",
+                );
             }
             continue;
         }
@@ -6755,7 +6830,7 @@ fn supervise_native(
                 PTRACE_CONT
             };
             if ptrace(request, host_pid, 0, delivered_signal) < 0 {
-                native_fail(instance, pid, b"native SIGCHLD resume failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native SIGCHLD resume failed");
             }
             continue;
         }
@@ -6768,7 +6843,7 @@ fn supervise_native(
                 PTRACE_CONT
             };
             if ptrace(request, host_pid, 0, SIGSTOP) < 0 {
-                native_fail(instance, pid, b"native foreground suspend failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native foreground suspend failed");
             }
             continue;
         }
@@ -6781,7 +6856,7 @@ fn supervise_native(
                 PTRACE_CONT
             };
             if ptrace(request, host_pid, 0, SIGCONT) < 0 {
-                native_fail(instance, pid, b"native foreground resume failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native foreground resume failed");
             }
             continue;
         }
@@ -6800,26 +6875,36 @@ fn supervise_native(
             write_all(b"\n");
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_CONT, host_pid, 0, signal as usize) < 0 {
-                native_fail(instance, pid, b"native signal delivery failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native signal delivery failed");
             }
             continue;
         }
         let mut entry_registers = None;
         let entry_syscall = if seccomp_entry {
             let mut number = 0usize;
+            // A failed request and a refused ABI are different findings. A
+            // task killed out of this stop by a sibling's fatal signal or
+            // exit_group answers no request, which is no supervision loss
+            // and must not be reported as a foreign syscall ABI.
             if ptrace(
                 PTRACE_GETEVENTMSG,
                 host_pid,
                 0,
                 &mut number as *mut _ as usize,
             ) < 0
-                || number == 0xffff
             {
+                native_killed_or_fail(instance, pid, host_pid, b"native syscall event read failed");
+                tasks[task_index] = Some(task);
+                continue;
+            }
+            if number == 0xffff {
                 native_fail(instance, pid, b"native requires the x86-64 syscall ABI");
             }
             let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
             if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
-                native_fail(instance, pid, b"native register read failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native register read failed");
+                tasks[task_index] = Some(task);
+                continue;
             }
             let registers = unsafe { registers.assume_init() };
             let syscall = registers.orig_rax;
@@ -6861,7 +6946,12 @@ fn supervise_native(
             task.awaiting_exit = true;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native SCM_RIGHTS cleanup resume failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native SCM_RIGHTS cleanup resume failed",
+                );
             }
             continue;
         }
@@ -6923,7 +7013,12 @@ fn supervise_native(
             line(b" operation=launch.configured-init policy-source=launch phase=entry syscall=59 action=mediate surface=configured-init result=pending");
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native configured init resume failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native configured init resume failed",
+                );
             }
             continue;
         }
@@ -6971,7 +7066,7 @@ fn supervise_native(
             write_all(&record[..length]);
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native yield resume failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native yield resume failed");
             }
             continue;
         }
@@ -6980,7 +7075,9 @@ fn supervise_native(
         } else {
             let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
             if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
-                native_fail(instance, pid, b"native register read failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native exit register read failed");
+                tasks[task_index] = Some(task);
+                continue;
             }
             unsafe { registers.assume_init() }
         };
@@ -7057,12 +7154,24 @@ fn supervise_native(
             if task.clone_call.phase == native_clone::Phase::Call
                 && !native_replay_signal_enter_call(host_pid, &mut task.replay_signal_mask)
             {
-                native_fail(instance, pid, b"native clone call mask restore failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native clone call mask restore failed",
+                );
+                tasks[task_index] = Some(task);
+                continue;
             }
             task.awaiting_exit = true;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native clone replay resume failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native clone replay resume failed",
+                );
             }
             continue;
         }
@@ -7078,12 +7187,24 @@ fn supervise_native(
             if task.network_call.phase == native_network::Phase::Call
                 && !native_replay_signal_enter_call(host_pid, &mut task.replay_signal_mask)
             {
-                native_fail(instance, pid, b"native network call mask restore failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native network call mask restore failed",
+                );
+                tasks[task_index] = Some(task);
+                continue;
             }
             task.awaiting_exit = true;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native network replay resume failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native network replay resume failed",
+                );
             }
             continue;
         }
@@ -7100,12 +7221,24 @@ fn supervise_native(
                 task.awaiting_exit = true;
                 tasks[task_index] = Some(task);
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native path cleanup resume failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native path cleanup resume failed",
+                    );
                 }
                 continue;
             }
             if !native_replay_signal_enter_call(host_pid, &mut task.replay_signal_mask) {
-                native_fail(instance, pid, b"native path call mask restore failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native path call mask restore failed",
+                );
+                tasks[task_index] = Some(task);
+                continue;
             }
         }
         if seccomp_entry && task.close_range_split.stage == NativeCloseRangeStage::Upper {
@@ -7129,14 +7262,24 @@ fn supervise_native(
             task.awaiting_exit = true;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native close range replay resume failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native close range replay resume failed",
+                );
             }
             continue;
         }
         if !seccomp_entry && !task.awaiting_exit && registers.orig_rax == u64::MAX {
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native child phase synchronization failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native child phase synchronization failed",
+                );
             }
             continue;
         }
@@ -7208,23 +7351,44 @@ fn supervise_native(
             use native_path::Phase;
             match task.path_call.phase {
                 Phase::Map => {
-                    task.path_call
+                    if task
+                        .path_call
                         .mapped(host_pid, &path_buffers[task_index], &mut registers)
-                        .unwrap_or_else(|_| {
-                            native_fail(instance, pid, b"native path snapshot write failed")
-                        });
+                        .is_err()
+                    {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native path snapshot write failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
+                    }
                     task.awaiting_exit = false;
                     tasks[task_index] = Some(task);
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native path snapshot resume failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native path snapshot resume failed",
+                        );
                     }
                     continue;
                 }
                 Phase::Call => {
                     if !native_replay_signal_enter_private(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native path cleanup mask failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native path cleanup mask failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     let result = if task.override_exit {
                         task.override_result
@@ -7238,7 +7402,12 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native path cleanup start failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native path cleanup start failed",
+                        );
                     }
                     continue;
                 }
@@ -7248,7 +7417,14 @@ fn supervise_native(
                     }
                     let _reissued = task.path_call.restore(&mut registers);
                     if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native path mask restore failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native path mask restore failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     task.override_exit = true;
                     task.override_result = registers.rax as i64;
@@ -7265,35 +7441,70 @@ fn supervise_native(
             use native_network::Phase;
             match task.network_call.phase {
                 Phase::Map if registers.rax as i64 >= 0 => {
-                    task.network_call
+                    if task
+                        .network_call
                         .mapped(host_pid, &network_buffers[task_index], &mut registers)
-                        .unwrap_or_else(|_| {
-                            native_fail(instance, pid, b"native network snapshot write failed")
-                        });
+                        .is_err()
+                    {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native network snapshot write failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
+                    }
                     task.awaiting_exit = false;
                     tasks[task_index] = Some(task);
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native network snapshot resume failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native network snapshot resume failed",
+                        );
                     }
                     continue;
                 }
                 Phase::Call => {
                     if !native_replay_signal_enter_private(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native network cleanup mask failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native network cleanup mask failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
-                    task.network_call
+                    if task
+                        .network_call
                         .completed_call(host_pid, &mut registers)
-                        .unwrap_or_else(|_| {
-                            native_fail(instance, pid, b"native network snapshot result failed")
-                        });
+                        .is_err()
+                    {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native network snapshot result failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
+                    }
                     task.awaiting_exit = false;
                     tasks[task_index] = Some(task);
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native network cleanup resume failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native network cleanup resume failed",
+                        );
                     }
                     continue;
                 }
@@ -7305,7 +7516,14 @@ fn supervise_native(
                     }
                     network_reissued = task.network_call.restore(&mut registers);
                     if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native network mask restore failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native network mask restore failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     task.override_exit = true;
                     task.override_result = registers.rax as i64;
@@ -7319,17 +7537,27 @@ fn supervise_native(
             let mut reissued = network_reissued;
             match task.clone_call.phase {
                 Phase::Map if registers.rax as i64 >= 0 => {
-                    task.clone_call
-                        .mapped(host_pid, &mut registers)
-                        .unwrap_or_else(|_| {
-                            native_fail(instance, pid, b"native clone snapshot write failed")
-                        });
+                    if task.clone_call.mapped(host_pid, &mut registers).is_err() {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native clone snapshot write failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
+                    }
                     task.awaiting_exit = false;
                     tasks[task_index] = Some(task);
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native clone snapshot resume failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native clone snapshot resume failed",
+                        );
                     }
                     continue;
                 }
@@ -7340,7 +7568,14 @@ fn supervise_native(
                         registers.rax as i64
                     };
                     if !native_replay_signal_enter_private(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native clone cleanup mask failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native clone cleanup mask failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     task.clone_call.unmap(&mut registers, result);
                     task.awaiting_exit = false;
@@ -7349,7 +7584,12 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native clone cleanup resume failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native clone cleanup resume failed",
+                        );
                     }
                     continue;
                 }
@@ -7361,7 +7601,14 @@ fn supervise_native(
                     }
                     reissued = task.clone_call.restore(&mut registers);
                     if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native clone mask restore failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native clone mask restore failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     task.override_exit = true;
                     task.override_result = registers.rax as i64;
@@ -7377,7 +7624,14 @@ fn supervise_native(
                     &mut identity as *mut _ as usize,
                 ) < 0
                 {
-                    native_fail(instance, pid, b"native waitid result read failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native waitid result read failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
                 let waited_host = identity as u32 as usize;
                 if waited_host != 0 {
@@ -7398,7 +7652,14 @@ fn supervise_native(
                         translated as usize,
                     ) < 0
                     {
-                        native_fail(instance, pid, b"native waitid result translation failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native waitid result translation failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 }
             }
@@ -7462,10 +7723,27 @@ fn supervise_native(
                 };
                 let wait_status = if task.wait_status == 0 {
                     0
+                } else if let Some(status) = read_tracee_u32(host_pid, task.wait_status as usize) {
+                    status
                 } else {
-                    read_tracee_u32(host_pid, task.wait_status as usize).unwrap_or_else(|| {
-                        native_fail(instance, pid, b"native wait status read failed")
-                    })
+                    // The caller was killed after its host wait4 returned: the
+                    // status word went with it, but the report is still the
+                    // child's. Ginux reaps a traced child before its parent
+                    // can, so a child no longer traced was reaped, and a live
+                    // one only reported a state change. Finish the bookkeeping
+                    // either way so a reaped child is not left a virtual
+                    // zombie.
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native wait status read failed",
+                    );
+                    if waited_task.tracing {
+                        0x7f
+                    } else {
+                        0
+                    }
                 };
                 let child_state_only =
                     waited_task.job_stopped || wait_status & 0xff == 0x7f || wait_status == 0xffff;
@@ -7544,7 +7822,14 @@ fn supervise_native(
                 let mask = task.close_range_split.mask;
                 task.close_range_split = NativeCloseRangeSplit::IDLE;
                 if !native_signal_mask_set(host_pid, mask) {
-                    native_fail(instance, pid, b"native close range mask restore failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native close range mask restore failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             if task.pending_protected_duplicate {
@@ -7575,7 +7860,14 @@ fn supervise_native(
                     registers.rax = task.override_result as u64;
                 }
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
-                    native_fail(instance, pid, b"native result override failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native result override failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             // One of the restart-block calls that ran on the host as itself
@@ -7764,7 +8056,12 @@ fn supervise_native(
                         if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                             || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
                         {
-                            native_fail(instance, pid, b"native SCM_RIGHTS cleanup start failed");
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native SCM_RIGHTS cleanup start failed",
+                            );
                         }
                         continue;
                     }
@@ -8053,11 +8350,25 @@ fn supervise_native(
                 // upper part's exit stop, keeping the caller's mask.
                 let mut mask = 0u64;
                 if !native_signal_mask_get_and_block(host_pid, &mut mask) {
-                    native_fail(instance, pid, b"native close range mask failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native close range mask failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
                 task.close_range_split.replay(&mut registers, mask);
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
-                    native_fail(instance, pid, b"native close range replay failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native close range replay failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             tasks[task_index] = Some(task);
@@ -8065,7 +8376,7 @@ fn supervise_native(
             task.clone_call.sigchld = false;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_CONT, host_pid, 0, signal) < 0 {
-                native_fail(instance, pid, b"native resume failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native resume failed");
             }
             continue;
         }
@@ -8088,7 +8399,15 @@ fn supervise_native(
                 Ok(snapshot) => {
                     task.path_call = snapshot;
                     if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native path mask block failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native path mask block failed",
+                        );
+                        task.path_call = native_path::Pending::empty();
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     task.path_call.map(&mut registers);
                     task.awaiting_exit = true;
@@ -8096,7 +8415,12 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native path snapshot setup failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native path snapshot setup failed",
+                        );
                     }
                     continue;
                 }
@@ -8112,7 +8436,12 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native path snapshot denial failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native path snapshot denial failed",
+                        );
                     }
                     continue;
                 }
@@ -8154,7 +8483,12 @@ fn supervise_native(
             task.awaiting_exit = true;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_fail(instance, pid, b"native restart continuation failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native restart continuation failed",
+                );
             }
             continue;
         }
@@ -8170,13 +8504,17 @@ fn supervise_native(
         if transfer_limit.is_some_and(|limit| registers.rdx > limit) {
             registers.rdx = transfer_limit.unwrap_or(registers.rdx);
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
-                native_fail(instance, pid, b"native transfer clamp failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native transfer clamp failed");
+                tasks[task_index] = Some(task);
+                continue;
             }
         }
         if syscall == 318 && registers.rsi > 256 {
             registers.rsi = 256;
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
-                native_fail(instance, pid, b"native getrandom clamp failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native getrandom clamp failed");
+                tasks[task_index] = Some(task);
+                continue;
             }
         }
         if syscall == 247 {
@@ -8228,7 +8566,12 @@ fn supervise_native(
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                 || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
             {
-                native_fail(instance, pid, b"native audit-netlink refusal failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native audit-netlink refusal failed",
+                );
             }
             continue;
         }
@@ -8264,7 +8607,12 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native Unix-address denial failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native Unix-address denial failed",
+                    );
                 }
                 continue;
             }
@@ -8385,7 +8733,15 @@ fn supervise_native(
                     (Ok(snapshot), None) => {
                         task.network_call = snapshot;
                         if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
-                            native_fail(instance, pid, b"native network mask block failed");
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native network mask block failed",
+                            );
+                            task.network_call = native_network::Pending::empty();
+                            tasks[task_index] = Some(task);
+                            continue;
                         }
                         task.network_call.map(&mut registers);
                         line(b"mediate surface=immutable-network-address result=pending");
@@ -8435,7 +8791,7 @@ fn supervise_native(
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                 || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
             {
-                native_fail(instance, pid, b"native SCM_RIGHTS denial failed");
+                native_killed_or_fail(instance, pid, host_pid, b"native SCM_RIGHTS denial failed");
             }
             continue;
         }
@@ -8475,7 +8831,15 @@ fn supervise_native(
                     }
                     task.network_call = snapshot;
                     if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native netlink mask block failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native netlink mask block failed",
+                        );
+                        task.network_call = native_network::Pending::empty();
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     task.network_call.map(&mut registers);
                     line(b"mediate surface=validated-loopback-netlink result=pending");
@@ -8493,7 +8857,12 @@ fn supervise_native(
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                 || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
             {
-                native_fail(instance, pid, b"native netlink snapshot setup failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native netlink snapshot setup failed",
+                );
             }
             continue;
         }
@@ -8524,7 +8893,12 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native socket-family denial failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native socket-family denial failed",
+                    );
                 }
                 continue;
             }
@@ -8539,7 +8913,15 @@ fn supervise_native(
                 Ok(snapshot) => {
                     task.network_call = snapshot;
                     if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native Unix-send mask block failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native Unix-send mask block failed",
+                        );
+                        task.network_call = native_network::Pending::empty();
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     task.network_call.map(&mut registers);
                     line(b"mediate surface=immutable-unix-send result=pending");
@@ -8557,7 +8939,12 @@ fn supervise_native(
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                 || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
             {
-                native_fail(instance, pid, b"native Unix-send snapshot setup failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native Unix-send snapshot setup failed",
+                );
             }
             continue;
         }
@@ -8638,7 +9025,15 @@ fn supervise_native(
                 (Ok(snapshot), None) => {
                     task.network_call = snapshot;
                     if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
-                        native_fail(instance, pid, b"native network mask block failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native network mask block failed",
+                        );
+                        task.network_call = native_network::Pending::empty();
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     task.network_call.map(&mut registers);
                     line(b"mediate surface=immutable-network-send result=pending");
@@ -8657,7 +9052,12 @@ fn supervise_native(
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                 || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
             {
-                native_fail(instance, pid, b"native network snapshot setup failed");
+                native_killed_or_fail(
+                    instance,
+                    pid,
+                    host_pid,
+                    b"native network snapshot setup failed",
+                );
             }
             continue;
         }
@@ -9138,7 +9538,7 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native lane emulation failed");
+                    native_killed_or_fail(instance, pid, host_pid, b"native lane emulation failed");
                 }
                 continue;
             }
@@ -9367,7 +9767,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native sysinfo emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native sysinfo emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if unsupported_socket_family => {
@@ -9381,7 +9788,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native socket family denial failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native socket family denial failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if socket_table_full => {
@@ -9395,7 +9809,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native socket limit denial failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native socket limit denial failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if socket_duplicate_table_full => {
@@ -9409,7 +9830,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native socket alias limit denial failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native socket alias limit denial failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if matches!(syscall, 2 | 257) && proc_fd_host_path_len.is_some() => {
@@ -9431,7 +9859,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native proc fd open resume failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native proc fd open resume failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -9728,7 +10163,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native pidfd info denial failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native pidfd info denial failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -10180,7 +10622,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native getpid emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native getpid emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == ginux_core::SYS_GETPRIORITY => {
@@ -10198,7 +10647,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native priority emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native priority emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == ginux_core::SYS_SETPRIORITY => {
@@ -10217,7 +10673,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native priority update emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native priority update emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 302 => {
@@ -10270,7 +10733,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native rlimit emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native rlimit emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 126 => {
@@ -10303,7 +10773,9 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual capset failed");
+                    native_killed_or_fail(instance, pid, host_pid, b"native virtual capset failed");
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 157 && matches!(registers.rdi, 23 | 24) => {
@@ -10331,7 +10803,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual capability prctl failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual capability prctl failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 135 => {
@@ -10355,7 +10834,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual personality failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual personality failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 317 => {
@@ -10380,7 +10866,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual seccomp failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual seccomp failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == ginux_core::SYS_REBOOT => {
@@ -10419,7 +10912,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual poweroff failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual poweroff failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == 63 => {
@@ -10441,7 +10941,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native uname emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native uname emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && matches!(syscall, 165 | 166) => {
@@ -10512,7 +11019,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual mount emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual mount emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == 112 => {
@@ -10535,7 +11049,9 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual setsid failed");
+                    native_killed_or_fail(instance, pid, host_pid, b"native virtual setsid failed");
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == 124 => {
@@ -10561,7 +11077,9 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual getsid failed");
+                    native_killed_or_fail(instance, pid, host_pid, b"native virtual getsid failed");
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == 121 => {
@@ -10587,7 +11105,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual getpgid failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual getpgid failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == 109 => {
@@ -10617,7 +11142,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual setpgid failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual setpgid failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate
@@ -10720,7 +11252,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual credential update failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual credential update failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && matches!(syscall, 92 | 93 | 94 | 260) => {
@@ -10754,7 +11293,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual file ownership failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual file ownership failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -10774,7 +11320,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual cgroup removal failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual cgroup removal failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -10791,7 +11344,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console chmod failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console chmod failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -10809,7 +11369,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console fchmodat failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console fchmodat failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -10832,7 +11399,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console fchmodat2 failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console fchmodat2 failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -10858,7 +11432,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console fchmod failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console fchmod failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if mode == 3 && syscall == 153 => {
@@ -10870,7 +11451,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console vhangup failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console vhangup failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Emulate if syscall == SYS_EXIT || syscall == SYS_EXIT_GROUP => {
@@ -10878,7 +11466,14 @@ fn supervise_native(
                 task.awaiting_exit = false;
                 task.override_exit = false;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native lifecycle resume failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native lifecycle resume failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 62 => {
@@ -10897,7 +11492,14 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native systemd poweroff signal failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native systemd poweroff signal failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 } else if privileged
                     && (registers.rdi as u32 as i32) < 0
@@ -10936,7 +11538,14 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native group signal emulation failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native group signal emulation failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 } else if privileged && registers.rdi > 0 && registers.rsi <= 64 {
                     let selected = registers.rdi as u32;
@@ -10951,7 +11560,14 @@ fn supervise_native(
                         if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                             || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                         {
-                            native_fail(instance, pid, b"native task signal translation failed");
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native task signal translation failed",
+                            );
+                            tasks[task_index] = Some(task);
+                            continue;
                         }
                     } else {
                         line(b"deny result=-3 reason=unknown-virtual-signal-target");
@@ -10978,7 +11594,14 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native virtual signal denial failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native virtual signal denial failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 }
             }
@@ -11003,13 +11626,27 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native pidfd continue emulation failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native pidfd continue emulation failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 } else if allowed {
                     line(b"mediate surface=virtual-pidfd-signal result=pending");
                     task.awaiting_exit = true;
                     if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                        native_fail(instance, pid, b"native pidfd signal resume failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native pidfd signal resume failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 } else {
                     line(b"deny result=-1 reason=invalid-virtual-pidfd-signal");
@@ -11020,7 +11657,14 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native pidfd signal denial failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native pidfd signal denial failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 }
             }
@@ -11040,7 +11684,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native executor resume failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native executor resume failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             // Only a descriptor tracked as the console has the virtual
@@ -11069,7 +11720,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console fstat failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console fstat failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11089,7 +11747,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console stat failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console stat failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11130,7 +11795,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console readlink failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console readlink failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11159,7 +11831,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual proc readlink failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual proc readlink failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11172,7 +11851,14 @@ fn supervise_native(
                 line(b"mediate surface=virtual-console-termios result=pending");
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native virtual console termios failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console termios failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11196,7 +11882,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console control failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console control failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11241,7 +11934,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual console job control failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console job control failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 32 => {
@@ -11263,7 +11963,14 @@ fn supervise_native(
                 task.pending_console_cloexec = false;
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native managed descriptor dup failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native managed descriptor dup failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 292 && registers.rdx & !0x8_0000 == 0 => {
@@ -11285,7 +11992,14 @@ fn supervise_native(
                 task.pending_console_cloexec = registers.rdx & O_CLOEXEC != 0;
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native managed descriptor dup3 failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native managed descriptor dup3 failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 292 => {
@@ -11297,7 +12011,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native invalid dup3 flags denial failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native invalid dup3 flags denial failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 33 => {
@@ -11327,7 +12048,14 @@ fn supervise_native(
                 task.pending_console_cloexec = false;
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native managed descriptor dup2 failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native managed descriptor dup2 failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11353,7 +12081,14 @@ fn supervise_native(
                 task.pending_console_cloexec = registers.rsi as u32 as u64 == F_DUPFD_CLOEXEC;
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native managed descriptor fcntl dup failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native managed descriptor fcntl dup failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11372,7 +12107,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native cgroup membership emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native cgroup membership emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11386,7 +12128,14 @@ fn supervise_native(
                 line(b"mediate surface=virtual-console result=pending");
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native virtual console write failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual console write failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11429,7 +12178,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual cgroup statfs failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual cgroup statfs failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 138 => {
@@ -11469,7 +12225,14 @@ fn supervise_native(
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                     {
-                        native_fail(instance, pid, b"native invalid fstatfs denial failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native invalid fstatfs denial failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                     tasks[task_index] = Some(task);
                     continue;
@@ -11494,7 +12257,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual fstatfs failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual fstatfs failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11506,7 +12276,14 @@ fn supervise_native(
                 line(b"mediate surface=virtual-cgroup result=pending");
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native cgroup descriptor close failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native cgroup descriptor close failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11522,7 +12299,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native protected device close failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native protected device close failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11538,7 +12322,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native protected console close failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native protected console close failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11548,7 +12339,14 @@ fn supervise_native(
                 line(b"mediate surface=virtual-mount-watch result=pending");
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native mount watch close failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native mount watch close failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11562,7 +12360,14 @@ fn supervise_native(
                 line(b"mediate surface=task-pipe result=pending");
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native task pipe close failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native task pipe close failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11631,7 +12436,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native virtual device open failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native virtual device open failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 293 => {
@@ -11639,7 +12451,9 @@ fn supervise_native(
                 task.pipe2_address = registers.rdi as usize;
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native pipe2 resume failed");
+                    native_killed_or_fail(instance, pid, host_pid, b"native pipe2 resume failed");
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if virtual_inotify_watch => {
@@ -11674,7 +12488,9 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native inotify resume failed");
+                    native_killed_or_fail(instance, pid, host_pid, b"native inotify resume failed");
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11760,7 +12576,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native close range resume failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native close range resume failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate
@@ -11795,7 +12618,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native proc fd link emulation failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native proc fd link emulation failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if mode == 3 && syscall == 435 => {
@@ -11828,7 +12658,15 @@ fn supervise_native(
                     Ok(snapshot) => {
                         task.clone_call = snapshot;
                         if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
-                            native_fail(instance, pid, b"native clone mask block failed");
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native clone mask block failed",
+                            );
+                            task.clone_call = native_clone::Pending::empty();
+                            tasks[task_index] = Some(task);
+                            continue;
                         }
                         task.clone_call.map(&mut registers);
                         line(b"mediate surface=immutable-clone-arguments result=pending");
@@ -11845,7 +12683,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native clone snapshot setup failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native clone snapshot setup failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate if native_arguments_allowed(syscall, &registers, mode) => {
@@ -11901,14 +12746,26 @@ fn supervise_native(
                         if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                             || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                         {
-                            native_fail(instance, pid, b"native invalid pidfd denial failed");
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native invalid pidfd denial failed",
+                            );
                         }
                         continue;
                     };
                     task.translated_rdi = registers.rdi;
                     registers.rdi = target_host_pid as u64;
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
-                        native_fail(instance, pid, b"native pidfd selector translation failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native pidfd selector translation failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 }
                 if mode == 3
@@ -11931,7 +12788,14 @@ fn supervise_native(
                         native_fail(instance, pid, b"native linkat fd target translation failed");
                     }
                     if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
-                        native_fail(instance, pid, b"native linkat register translation failed");
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native linkat register translation failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
                     }
                 }
                 if mode == 3
@@ -11966,7 +12830,12 @@ fn supervise_native(
                                 < 0
                                 || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                             {
-                                native_fail(instance, pid, b"native invalid waitid denial failed");
+                                native_killed_or_fail(
+                                    instance,
+                                    pid,
+                                    host_pid,
+                                    b"native invalid waitid denial failed",
+                                );
                             }
                             continue;
                         };
@@ -12030,7 +12899,12 @@ fn supervise_native(
                         if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                             || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                         {
-                            native_fail(instance, pid, b"native unsupported waitid denial failed");
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native unsupported waitid denial failed",
+                            );
                         }
                         continue;
                     }
@@ -12061,7 +12935,12 @@ fn supervise_native(
                                 < 0
                                 || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                             {
-                                native_fail(instance, pid, b"native invalid wait denial failed");
+                                native_killed_or_fail(
+                                    instance,
+                                    pid,
+                                    host_pid,
+                                    b"native invalid wait denial failed",
+                                );
                             }
                             continue;
                         };
@@ -12069,7 +12948,14 @@ fn supervise_native(
                         registers.rdi = target.host_pid as u64;
                         if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                         {
-                            native_fail(instance, pid, b"native wait selector translation failed");
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native wait selector translation failed",
+                            );
+                            tasks[task_index] = Some(task);
+                            continue;
                         }
                     } else {
                         write_all(b"deny result=-");
@@ -12083,7 +12969,12 @@ fn supervise_native(
                         if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                             || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                         {
-                            native_fail(instance, pid, b"native process-group wait denial failed");
+                            native_killed_or_fail(
+                                instance,
+                                pid,
+                                host_pid,
+                                b"native process-group wait denial failed",
+                            );
                         }
                         continue;
                     }
@@ -12102,7 +12993,14 @@ fn supervise_native(
                     }
                 }
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_fail(instance, pid, b"native mediated syscall failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native mediated syscall failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Mediate => {
@@ -12114,7 +13012,14 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native argument denial failed");
+                    native_killed_or_fail(
+                        instance,
+                        pid,
+                        host_pid,
+                        b"native argument denial failed",
+                    );
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             Action::Deny(errno) => {
@@ -12128,7 +13033,9 @@ fn supervise_native(
                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
                 {
-                    native_fail(instance, pid, b"native syscall denial failed");
+                    native_killed_or_fail(instance, pid, host_pid, b"native syscall denial failed");
+                    tasks[task_index] = Some(task);
+                    continue;
                 }
             }
             _ => native_fail(instance, pid, b"invalid native contract decision"),
