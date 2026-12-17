@@ -42,6 +42,11 @@ if docker info >/dev/null 2>&1; then
     else
         printf '%s\n' 'doctor: pinned image helper      absent (run make image-helper-fetch)'
     fi
+    if test -n "$(docker image ls -q ginux-rpm-builder 2>/dev/null)"; then
+        printf '%s\n' 'doctor: Docker RPM builder       present'
+    else
+        printf '%s\n' 'doctor: Docker RPM builder       absent (built on first make rpm)'
+    fi
 else
     printf '%s\n' 'doctor: Docker engine            NOT RUNNING' >&2
     missing=1
