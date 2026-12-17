@@ -90,6 +90,21 @@ pub const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
 pub const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
 pub const SECCOMP_SET_MODE_FILTER: usize = 1;
 pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: usize = 1 << 3;
+/// Private channel between the supervisor's ptrace stop and its notification
+/// listener.
+///
+/// A descriptor can only be installed into a task through
+/// `SECCOMP_IOCTL_NOTIF_ADDFD`, which needs a live notification; a ptrace
+/// stop cannot produce one. seccomp cannot inspect a pathname, so device
+/// opens cannot be routed to the listener by filtering `openat` -- and
+/// sending every `openat` there would displace the filesystem lane.
+///
+/// Instead the supervisor rewrites a device open at its ptrace stop into
+/// this number, which the filter alone recognises. The kernel never executes
+/// it: there is no such syscall, and the filter answers before dispatch. A
+/// workload may invoke it directly, so the supervisor honours a notification
+/// only when it matches a rewrite it just performed.
+pub const SYS_GINUX_DEVICE_TRAMPOLINE: u32 = 0x3fff_0001;
 pub const HOST_NOBODY_UID: usize = 65_534;
 pub const HOST_NOBODY_GID: usize = 65_534;
 
@@ -159,6 +174,18 @@ pub fn install_trace_filter(direct_yield: bool) -> isize {
             code: BPF_JMP_JEQ_K,
             jt: 0,
             jf: 1,
+            k: SYS_GINUX_DEVICE_TRAMPOLINE,
+        },
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_USER_NOTIF,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 1,
             k: 24,
         },
         SockFilter {
@@ -178,11 +205,9 @@ pub fn install_trace_filter(direct_yield: bool) -> isize {
         len: paranoid_filter.len() as u16,
         filter: paranoid_filter.as_ptr(),
     };
-    let flags = if direct_yield {
-        0
-    } else {
-        SECCOMP_FILTER_FLAG_NEW_LISTENER
-    };
+    // The listener is created in every dispatch mode. Paranoid uses it for
+    // `sched_yield` as well; selective uses it only for device descriptors.
+    let flags = SECCOMP_FILTER_FLAG_NEW_LISTENER;
     unsafe {
         syscall3(
             SYS_SECCOMP,

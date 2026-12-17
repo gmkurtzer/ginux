@@ -435,26 +435,18 @@ prepare_root() {
     # materialized nodes left by an older runtime, retaining only mountpoints.
     find "$root/proc" -mindepth 1 -delete
     find "$root/sys" -mindepth 1 -delete
-    # Device nodes and the ownership change both require host root. `mknod`
-    # is refused even to a user namespace's root, because a device node is a
-    # global resource, and the ownership change only matters when the runtime
-    # is going to drop to the host nobody identity -- which it does not do
-    # when its own root is namespaced.
+    # The device tree's names are not written here. The runtime rebuilds
+    # them in the instance root from the contract on every start, so the
+    # names on disk follow a contract that changes and cannot drift from
+    # the nodes the supervisor serves.
+    #
+    # The ownership change only matters when the runtime is going to drop to
+    # the host nobody identity, which it does not do when its own root is
+    # namespaced.
     if host_root_is_real; then
-        for device_spec in 'console 5 0 600' 'null 1 3 666' 'zero 1 5 666' 'random 1 8 666' 'urandom 1 9 666'; do
-            device_ifs=$IFS
-            IFS=' '
-            set -- $device_spec
-            IFS=$device_ifs
-            test -e "$root/dev/$1" || mknod -m "$4" "$root/dev/$1" c "$2" "$3"
-        done
-        # The runtime drops root-launched workloads to the host nobody
-        # identity. Ginux maintains instance-visible credentials
-        # independently.
         chown -R 65534:65534 "$root"
     else
-        printf 'GINUX_PREPARE: unprivileged root=%s devices=absent ownership=caller\n' \
-            "$root" >&2
+        printf 'GINUX_PREPARE: unprivileged root=%s ownership=caller\n' "$root" >&2
     fi
     find "$root" -type d -exec chmod u+w {} +
     test ! -e "$root/etc/shadow" || chmod 600 "$root/etc/shadow"
