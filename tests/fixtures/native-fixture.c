@@ -1603,6 +1603,20 @@ long native_fixture_main(const word *stack)
             print_result("GINUX_FIXTURE: inherited-memfd-fallocate=", call4(285, 0, 0, 0, 234));
             return 0;
         }
+        if (scenario[1] == 'f') {
+            long memfd = call3(319, (word)"x", 0, 0);
+            int pipe_fds[2] = {-1, -1};
+            print_result("GINUX_FIXTURE: fchmod-empty-deny-memfd=",
+                         memfd < 0 ? -1000 : call3(91, memfd, 0600, 0));
+            print_result("GINUX_FIXTURE: fchmod-empty-deny-pipe=",
+                         call3(293, (word)pipe_fds, 0, 0) < 0
+                             ? -1000 : call3(91, pipe_fds[1], 0600, 0));
+            print_result("GINUX_FIXTURE: fchmod-empty-deny-memfd-setid=",
+                         memfd < 0 ? -1000 : call3(91, memfd, 02755, 0));
+            print_result("GINUX_FIXTURE: fchmod-empty-deny-null-fd=",
+                         call3(91, 240, 0, 0));
+            return 0;
+        }
         /* Metadata changes through a denied file: timestamps and xattrs. */
         static long stamp[4] = {1000000000, 0, 1000000000, 0};
         long denied = call3(2, (word)"/deny/file", 0 /* O_RDONLY */, 0);
@@ -1695,10 +1709,14 @@ long native_fixture_main(const word *stack)
                          call4(280, memfd, 0, (word)stamp, 0));
             print_result("GINUX_FIXTURE: metadata-memfd-fsetxattr-denied=",
                          call6(190, memfd, (word)"user.ginux", (word)"denied", 6, 0, 0));
+            print_result("GINUX_FIXTURE: metadata-memfd-fchmod-denied=",
+                         call3(91, memfd, 0600, 0));
             int pipe_fds[2] = {-1, -1};
+            long pipe_ok = call3(293, (word)pipe_fds, 0, 0) == 0;
             print_result("GINUX_FIXTURE: metadata-pipe-ftruncate-denied=",
-                         call3(293, (word)pipe_fds, 0, 0) < 0
-                             ? -1000 : call3(77, pipe_fds[1], 0, 0));
+                         !pipe_ok ? -1000 : call3(77, pipe_fds[1], 0, 0));
+            print_result("GINUX_FIXTURE: metadata-pipe-fchmod-denied=",
+                         !pipe_ok ? -1000 : call3(91, pipe_fds[1], 0600, 0));
             print_result("GINUX_FIXTURE: metadata-named-memfd-ftruncate-denied=",
                          call3(77, 0, 0, 0));
         }
