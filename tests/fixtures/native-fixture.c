@@ -541,6 +541,83 @@ static void report_owners(const char *file, const char *path)
     print_owner(file, "statx", result, sx[5], sx[6]);
 }
 
+/* A CLONE_THREAD child that runs entry() and exits. With CLONE_CHILD_CLEARTID
+ * in flags, the kernel clears *ctid and wakes its futex when the thread is
+ * gone. */
+long native_thread_run(word flags, word stack, word ctid, void (*entry)(void));
+__asm__(".global native_thread_run\n"
+        "native_thread_run:\n"
+        "push %r12\n"
+        "mov %rcx, %r12\n"
+        "mov %rdx, %r10\n"
+        "xor %edx, %edx\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "call *%r12\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: pop %r12\n"
+        "ret\n");
+
+/* Wait, bounded, until the kernel has cleared the join cell of a thread. */
+static void identity_join_thread(volatile int *cell)
+{
+    static const word step[2] = {0, 100000000};
+    for (int at = 0; *cell && at < 30; ++at)
+        call6(202, (word)cell, 0 /* FUTEX_WAIT */, 1, (word)step, 0, 0);
+}
+
+static volatile long identity_pid = -1000, identity_tid = -1000, identity_priority = -1000;
+static volatile long identity_limit = -1000, identity_link = -1000, identity_setpgid = -1000;
+static volatile long identity_child, identity_fd;
+static volatile long session_result = -1000, session_id = -1000;
+
+static word path_text(char *out, word at, const char *text)
+{
+    while (*text) out[at++] = *text++;
+    return at;
+}
+
+static word path_number(char *out, word at, long value)
+{
+    char digits[24];
+    word count = 0;
+    do digits[count++] = '0' + value % 10; while (value /= 10);
+    while (count) out[at++] = digits[--count];
+    return at;
+}
+
+/* The calls that name the caller's process, made by a thread. */
+static void identity_thread(void)
+{
+    char path[48], link[48];
+    word at;
+    identity_pid = call3(39, 0, 0, 0);
+    identity_tid = call3(186, 0, 0, 0);
+    identity_priority = call3(140, 0 /* PRIO_PROCESS */, identity_pid, 0);
+    identity_limit = call4(302, identity_pid, 7 /* RLIMIT_NOFILE */, 0, 0);
+    at = path_text(path, 0, "/proc/");
+    at = path_number(path, at, identity_pid);
+    at = path_number(path, path_text(path, at, "/fd/"), identity_fd);
+    path[at] = 0;
+    long length = call3(89, (word)path, (word)link, sizeof link);
+    identity_link = length == 9;
+    for (word index = 0; index < 9 && identity_link; ++index)
+        identity_link = link[index] == "/scenario"[index];
+    identity_setpgid = call3(109, identity_child, identity_child, 0);
+}
+
+static void session_thread(void)
+{
+    session_result = call3(112, 0, 0, 0);
+    session_id = call3(124, 0, 0, 0);
+}
+
 long native_fixture_main(const word *stack)
 {
     char scenario[16] = {0};
@@ -1946,6 +2023,80 @@ long native_fixture_main(const word *stack)
         int status = 0;
         long waited = call4(61, pid, (word)&status, 0, 0);
         print_result("GINUX_FIXTURE: child-std-streams=", waited == pid ? (status >> 8) & 0xff : -1);
+        return 0;
+    }
+    case '&': {
+        /* A thread is a task of its process: getpid answers the process id
+         * from every thread, a pid argument naming the process is the
+         * caller's own, and setpgid and setsid act for the whole process. */
+        static volatile int identity_join, session_join;
+        static const word idle_step[2] = {0, 100000000};
+        static int idle;
+        const word thread = 0x250f00; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID */
+        word thread_stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        long main_pid = call3(39, 0, 0, 0);
+        int status = 0, held[2] = {-1, -1};
+        char byte;
+        /* A child for the thread to move into its own group. It blocks in
+         * one read until the parent closes the write end. */
+        call3(293, (word)held, 0, 0);
+        identity_fd = call3(2, (word)"/scenario", 0 /* O_RDONLY */, 0);
+        identity_child = call3(57, 0, 0, 0);
+        if (identity_child == 0) {
+            call3(3, held[1], 0, 0);
+            call3(0, held[0], (word)&byte, 1);
+            call3(231, 0, 0, 0);
+        }
+        identity_join = 1;
+        if (native_thread_run(thread, thread_stack + 16384, (word)&identity_join,
+                              identity_thread) > 0)
+            identity_join_thread(&identity_join);
+        print_result("GINUX_FIXTURE: thread-getpid-equals-main=", identity_pid == main_pid);
+        print_result("GINUX_FIXTURE: thread-gettid-differs=",
+                     identity_tid > 0 && identity_tid != main_pid);
+        print_result("GINUX_FIXTURE: thread-getpriority=", identity_priority);
+        print_result("GINUX_FIXTURE: thread-prlimit=", identity_limit);
+        print_result("GINUX_FIXTURE: thread-readlink-fd=", identity_link);
+        print_result("GINUX_FIXTURE: thread-setpgid-child=", identity_setpgid);
+        print_result("GINUX_FIXTURE: thread-setpgid-child-group=",
+                     call3(121, identity_child, 0, 0) == identity_child);
+        call3(3, held[1], 0, 0);
+        call3(3, held[0], 0, 0);
+        if (identity_child > 0) call4(61, identity_child, (word)&status, 0, 0);
+        /* In a child process, a thread starts a session. */
+        long session_child = call3(57, 0, 0, 0);
+        if (session_child == 0) {
+            long self = call3(39, 0, 0, 0);
+            session_join = 1;
+            if (native_thread_run(thread, thread_stack + 16384, (word)&session_join,
+                                  session_thread) > 0)
+                identity_join_thread(&session_join);
+            print_result("GINUX_FIXTURE: thread-setsid=", session_result == self);
+            print_result("GINUX_FIXTURE: thread-session=", session_id == self);
+            print_result("GINUX_FIXTURE: main-session=", call3(124, 0, 0, 0) == self);
+            call3(231, 0, 0, 0);
+        }
+        status = -1;
+        print_result("GINUX_FIXTURE: setsid-child-exit=",
+                     session_child > 0
+                     && call4(61, session_child, (word)&status, 0, 0) == session_child
+                     && status == 0);
+        /* A child that has exited and is not yet reaped can still be moved
+         * into its own group. EOF on the pipe comes as the child goes; the
+         * short sleep is only there to let the supervisor see the exit. */
+        int exited[2] = {-1, -1};
+        call3(293, (word)exited, 0, 0);
+        long zombie = call3(57, 0, 0, 0);
+        if (zombie == 0) {
+            call3(3, exited[0], 0, 0);
+            call3(231, 0, 0, 0);
+        }
+        call3(3, exited[1], 0, 0);
+        call3(0, exited[0], (word)&byte, 1);
+        call6(202, (word)&idle, 0 /* FUTEX_WAIT */, 0, (word)idle_step, 0, 0);
+        print_result("GINUX_FIXTURE: setpgid-exited-child=", call3(109, zombie, zombie, 0));
+        call3(3, exited[0], 0, 0);
+        if (zombie > 0) call4(61, zombie, (word)&status, 0, 0);
         return 0;
     }
 #ifdef CLONE_SNAPSHOT_COLLISION

@@ -599,6 +599,9 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
         Ok(())
     }
 
+    /// `setpgid` acts on processes: `0` is the caller's process, a pid that
+    /// names another thread is refused, and every thread of the target
+    /// follows. Returns the target's leader.
     pub fn set_process_group_for(
         &mut self,
         caller: TaskId,
@@ -608,7 +611,7 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
         let caller_index = self.index(caller)?;
         let caller_task = self.tasks[caller_index];
         let target_pid = if target_pid == 0 {
-            caller_task.id.pid
+            caller_task.tgid
         } else {
             target_pid
         };
@@ -618,7 +621,10 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
             .position(|task| task.occupied && task.id.pid == target_pid)
             .ok_or(ProcessError::InvalidTask)?;
         let target = self.tasks[target_index];
-        if target.id != caller && target.parent != caller_task.id.pid {
+        if target.id.pid != target.tgid {
+            return Err(ProcessError::InvalidState);
+        }
+        if target.tgid != caller_task.tgid && target.parent != caller_task.tgid {
             return Err(ProcessError::PermissionDenied);
         }
         if target.session != caller_task.session || target.session == target.id.pid {
@@ -632,7 +638,11 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
         if !group_exists {
             return Err(ProcessError::PermissionDenied);
         }
-        self.tasks[target_index].process_group = group;
+        for task in &mut self.tasks {
+            if task.occupied && task.tgid == target.tgid {
+                task.process_group = group;
+            }
+        }
         Ok(target.id)
     }
 
@@ -648,15 +658,20 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
             }))
     }
 
+    /// `setsid` acts for the caller's process: every thread gets its tgid.
     pub fn create_session(&mut self, id: TaskId) -> Result<u32, ProcessError> {
         let index = self.index(id)?;
-        let pid = self.tasks[index].id.pid;
-        if self.tasks[index].process_group == pid {
+        let tgid = self.tasks[index].tgid;
+        if self.tasks[index].process_group == tgid {
             return Err(ProcessError::PermissionDenied);
         }
-        self.tasks[index].session = pid;
-        self.tasks[index].process_group = pid;
-        Ok(pid)
+        for task in &mut self.tasks {
+            if task.occupied && task.tgid == tgid {
+                task.session = tgid;
+                task.process_group = tgid;
+            }
+        }
+        Ok(tgid)
     }
 
     pub fn credentials_mut(&mut self, id: TaskId) -> Result<&mut Credentials, ProcessError> {
@@ -1955,6 +1970,66 @@ mod tests {
         assert_eq!(table.set_process_group_for(job, 0, 0), Ok(job));
         assert_eq!(
             table.set_process_group_for(init, job.pid, job.pid),
+            Err(ProcessError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn thread_sets_process_group_for_its_process() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let shell = table.fork(init).unwrap();
+        let thread = table.clone_thread(shell).unwrap();
+        let job = table.fork(shell).unwrap();
+        let job_thread = table.clone_thread(job).unwrap();
+        // The process's child is the caller's child, whichever thread asks,
+        // and every thread of the child follows.
+        assert_eq!(
+            table.set_process_group_for(thread, job.pid, job.pid),
+            Ok(job)
+        );
+        assert_eq!(table.view(job).unwrap().process_group, job.pid);
+        assert_eq!(table.view(job_thread).unwrap().process_group, job.pid);
+        // Pid 0 and the process's own pid both name the process, not the thread.
+        assert_eq!(table.set_process_group_for(thread, 0, job.pid), Ok(shell));
+        assert_eq!(table.view(shell).unwrap().process_group, job.pid);
+        assert_eq!(table.view(thread).unwrap().process_group, job.pid);
+        assert_eq!(
+            table.set_process_group_for(thread, shell.pid, shell.pid),
+            Ok(shell)
+        );
+        assert_eq!(table.view(shell).unwrap().process_group, shell.pid);
+        assert_eq!(table.view(thread).unwrap().process_group, shell.pid);
+        // A thread that leads no group is not a process, even the caller's own.
+        assert_eq!(
+            table.set_process_group_for(shell, thread.pid, thread.pid),
+            Err(ProcessError::InvalidState)
+        );
+        assert_eq!(
+            table.set_process_group_for(thread, thread.pid, thread.pid),
+            Err(ProcessError::InvalidState)
+        );
+    }
+
+    #[test]
+    fn thread_creates_session_for_its_process() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let child = table.fork(init).unwrap();
+        let first = table.clone_thread(child).unwrap();
+        let second = table.clone_thread(child).unwrap();
+        let other = table.fork(init).unwrap();
+        assert_eq!(table.create_session(first), Ok(child.pid));
+        for task in [child, first, second] {
+            let view = table.view(task).unwrap();
+            assert_eq!(view.session, child.pid);
+            assert_eq!(view.process_group, child.pid);
+        }
+        let view = table.view(other).unwrap();
+        assert_eq!((view.session, view.process_group), (init.pid, init.pid));
+        // The process now leads its group, whichever thread asks again.
+        assert_eq!(
+            table.create_session(second),
             Err(ProcessError::PermissionDenied)
         );
     }
