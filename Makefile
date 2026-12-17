@@ -482,15 +482,21 @@ clean:
 	cargo clean
 	@./scripts/clean-build.sh
 
-.PHONY: build-launch-fixture test-launch test-native-supervision
+.PHONY: build-launch-fixture test-launch test-native-supervision test-native-kill-at-stop
 build-launch-fixture:
 	mkdir -p .artifacts/launch
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/launch-fixture.c -o .artifacts/launch/launch-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/native-fixture.c -o .artifacts/launch/native-fixture
+	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror tests/fixtures/kill-at-stop-fixture.c -o .artifacts/launch/kill-at-stop-fixture
 	$(CC) -nostdlib -static -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -DCLONE_SNAPSHOT_COLLISION -Wl,--section-start=.ginux_clone_collision=0x600000000000 tests/fixtures/native-fixture.c -o .artifacts/launch/native-clone-collision-fixture
 
 test-launch:
 	python3 scripts/test-launch.py $(GINUX) .artifacts/launch/launch-fixture
+
+# A managed task killed while Ginux holds one of its stops must end only that
+# task. Not yet part of test-native-supervision: current main fails it.
+test-native-kill-at-stop:
+	python3 scripts/test-native-kill-at-stop.py $(GINUX) .artifacts/launch/kill-at-stop-fixture
 
 test-native-supervision:
 	python3 scripts/test-native-supervision.py $(GINUX) .artifacts/launch/native-fixture

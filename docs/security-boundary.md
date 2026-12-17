@@ -74,6 +74,21 @@ shared-address-space private replay fails the instance closed. The detailed
 support, denial, resource, liveness, and issue #290
 traceability record is [filesystem-mediation.md](filesystem-mediation.md).
 
+### Availability limitation
+
+Unprivileged code inside an instance can terminate the instance in both
+paranoid and the default selective dispatch. A managed task can die while the
+balanced native supervisor holds one of its stops: a sibling's fatal signal or
+`exit_group` kills every thread of the group, including one whose stop Ginux
+is handling, and a kill from outside does the same. The supervisor's next
+ptrace request on that task then fails, and the supervisor treats the failure
+as supervision loss and fails the instance closed. This is an availability
+defect, not a confidentiality or integrity one: the instance stops rather than
+running unsupervised. `make test-native-kill-at-stop` kills a task at each
+ptrace request Ginux makes on it in the entry, exit, path, Unix-send, and
+clone3 lanes; on current `main` every one of those kills terminates the
+instance.
+
 ## Trusted and excluded components
 
 The Host kernel and ptrace implementation, CPU and hardware, boot chain,
