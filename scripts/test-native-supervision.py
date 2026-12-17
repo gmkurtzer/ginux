@@ -172,6 +172,32 @@ sys_read = ["/"]
               and "GINUX_FIXTURE: deferred-holder-status=0\n" in out
               and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
 
+        # A thread other than its group's leader may exec, in a child process
+        # and in the instance's first process. Linux kills the other threads,
+        # blocked in a futex or held in a deferred mkdir, and the new program
+        # goes on under the leader's virtual pid. It keeps its parent and the
+        # calling thread's descriptors, and no descriptor barrier or
+        # filesystem lease stays behind to block its open and mkdir.
+        code, out = run(">-thread-exec", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a thread's exec continues as its process", code == 0 and fixture == [
+            "GINUX_FIXTURE: thread-exec-idle=1",
+            "GINUX_FIXTURE: thread-exec-pid=2", "GINUX_FIXTURE: thread-exec-tid=2",
+            "GINUX_FIXTURE: thread-exec-ppid=1", "GINUX_FIXTURE: thread-exec-virtual-read=8",
+            "GINUX_FIXTURE: thread-exec-leader-virtual-read=8",
+            "GINUX_FIXTURE: thread-exec-open=1", "GINUX_FIXTURE: thread-exec-mkdir=0",
+            "GINUX_FIXTURE: thread-exec-child-status=7",
+            "GINUX_FIXTURE: thread-exec-deferred-status=9",
+            "GINUX_FIXTURE: thread-exec-holder-status=0",
+            "GINUX_FIXTURE: thread-exec-pid=1", "GINUX_FIXTURE: thread-exec-tid=1",
+            "GINUX_FIXTURE: thread-exec-ppid=0", "GINUX_FIXTURE: thread-exec-virtual-read=8",
+            "GINUX_FIXTURE: thread-exec-leader-virtual-read=8",
+            "GINUX_FIXTURE: thread-exec-open=1", "GINUX_FIXTURE: thread-exec-mkdir=0"]
+              and (root / "tmp/thread-exec-child").is_dir()
+              and (root / "tmp/thread-exec-init").is_dir()
+              and not (root / "tmp/thread-exec-deferred").exists()
+              and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
         code, out = run("ysinfo")
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("sysinfo is deterministic and private", code == 0 and fixture == [

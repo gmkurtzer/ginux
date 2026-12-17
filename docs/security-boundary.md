@@ -70,7 +70,10 @@ A per-instance read/write commit barrier keeps policy resolution and kernel
 execution on one stable namespace generation, including admitted exec and
 inotify paths. Successful exec retires the owning replay state and lease;
 separate-process death can release only its own lease, while interruption of a
-shared-address-space private replay fails the instance closed. The detailed
+shared-address-space private replay fails the instance closed, except when an
+exec in the same thread group succeeds with no live `vfork` child sharing that
+address space (if the exec fails or aborts, or a `vfork` child keeps the old
+address space alive, the instance still fails closed). The detailed
 support, denial, resource, liveness, and issue #290
 traceability record is [filesystem-mediation.md](filesystem-mediation.md).
 
@@ -89,8 +92,8 @@ paranoid and the default selective dispatch, through the cases that keep
 failing closed while replay snapshots are created per call:
 
 - a task killed during a clone3 replay, whatever its address space;
-- a thread killed during a path replay, even when its whole thread group dies
-  with it;
+- a thread killed during a path replay, except when an exec in the same thread
+  group succeeds with no live `vfork` child sharing that address space;
 - a parent killed at the stop that reports its new child.
 
 This is an availability defect, not a confidentiality or integrity one: the
