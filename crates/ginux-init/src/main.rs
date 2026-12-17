@@ -6230,8 +6230,11 @@ fn supervise_native(
         // lock the brokers share. The only exception is a task killed out of
         // its stop mid-record (native_killed_or_fail): finish that record
         // here rather than hold the lock across the wait, where the next
-        // record would wait for it forever.
-        if audit_locked.get() {
+        // record would wait for it forever. A record dropped by the audit
+        // budget holds no lock, but its newline still ends the suppression,
+        // which would otherwise swallow the next stop's network and policy
+        // audit lines.
+        if audit_locked.get() || suppress_audit_record.get() {
             write_all(b" result=killed-in-stop\n");
         }
         let deferred_ready = |slot: usize, status: &i32| {
@@ -6515,15 +6518,13 @@ fn supervise_native(
                 task.clone_call.flags() & crate::process_hooks::CLONE_FILES != 0
             } else {
                 let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
+                // Stays fatal even for a killed parent, like the event read
+                // above: the child is already in the virtual process table,
+                // the PID map and the virtual kernel, and holds a lifetime
+                // pin, but has no task slot yet. A forked child outlives its
+                // parent's SIGKILL, and nothing would ever register it.
                 if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native child creation read failed",
-                    );
-                    tasks[task_index] = Some(task);
-                    continue;
+                    native_fail(instance, pid, b"native child creation read failed");
                 }
                 let registers = unsafe { registers.assume_init() };
                 registers.orig_rax == 56 && registers.rdi & crate::process_hooks::CLONE_FILES != 0
