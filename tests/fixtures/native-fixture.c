@@ -676,6 +676,108 @@ __asm__(".global native_thread_exit_spawn\n"
         "ud2\n"
         "1: ret\n");
 
+/* A CLONE_THREAD child that runs ENTRY on its own stack and exits. */
+long native_thread_entry(word flags, word stack, void (*entry)(void));
+__asm__(".global native_thread_entry\n"
+        "native_thread_entry:\n"
+        "push %r12\n"
+        "mov %rdx, %r12\n"
+        "xor %edx, %edx\n"
+        "xor %r10d, %r10d\n"
+        "xor %r8d, %r8d\n"
+        "mov $56, %eax\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "call *%r12\n"
+        "mov $60, %eax\n"
+        "xor %edi, %edi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: pop %r12\n"
+        "ret\n");
+
+static volatile int thread_exec_leader, thread_exec_idle, thread_exec_moved;
+static const char *thread_exec_argument;
+
+static void thread_exec_sleep(word milliseconds)
+{
+    word pause[2] = {0, milliseconds * 1000000};
+    call4(230, 1 /* CLOCK_MONOTONIC */, 0, (word)pause, 0);
+}
+
+/* Wait, for at most ten seconds, until a thread is blocked in FUTEX_WAIT on
+ * CELL. Only a blocked thread can be moved to another futex, and moving it
+ * does not wake it. */
+static int thread_exec_blocked(volatile int *cell)
+{
+    for (int at = 0; at < 1000; ++at) {
+        if (call6(202, (word)cell, 4 /* FUTEX_CMP_REQUEUE */, 0, 1,
+                  (word)&thread_exec_moved, 0) == 1)
+            return 1;
+        thread_exec_sleep(10);
+    }
+    return 0;
+}
+
+static void thread_exec_run(void)
+{
+    const char *argv[] = {"/usr/bin/bash", thread_exec_argument, 0};
+    if (!thread_exec_blocked(&thread_exec_leader)) return;
+    /* The worker's own virtual descriptor, opened after the leader's
+     * /proc/stat (10000) in the table they share, so it is 10001. */
+    call3(2, (word)"/proc/version", 0, 0);
+    call3(59, (word)argv[0], (word)argv, 0);
+}
+
+/* Run the fixture again with ARGUMENT from a second thread while this one,
+ * the leader, opens a virtual /proc file after the worker exists and waits.
+ * Returns only when that failed. */
+static long thread_exec_from_thread(word stack_top, const char *argument)
+{
+    static const word limit[2] = {10, 0};
+    thread_exec_argument = argument;
+    if (native_thread_entry(0x50f00, stack_top, thread_exec_run) > 0) {
+        /* Opened after thread creation: the worker shares this descriptor
+         * table and must keep this fd (10000) across its exec, alongside the
+         * worker's own /proc/version (10001). */
+        call3(2, (word)"/proc/stat", 0, 0);
+        call6(202, (word)&thread_exec_leader, 0 /* FUTEX_WAIT */, 0, (word)limit, 0, 0);
+    }
+    return 99;
+}
+
+/* The exit status of child PID, or -1 if it has none after ten seconds. */
+static long thread_exec_wait(long pid)
+{
+    int status = 0;
+    for (int at = 0; pid > 0 && at < 1000; ++at) {
+        long waited = call4(61, pid, (word)&status, 1 /* WNOHANG */, 0);
+        if (waited != 0) return waited == pid && (status & 0x7f) == 0 ? status >> 8 : -1;
+        thread_exec_sleep(10);
+    }
+    return -1;
+}
+
+/* A host path to cgroup.procs too long for the virtual kernel tree (192
+ * bytes), which the test harness creates as a plain file. */
+#define TABLE_LONG_CGROUP_PROCS                                                \
+    "/sys/fs/cgroup/./././././././././././././././././././././././././././././" \
+    "./././././././././././././././././././././././././././././././././././." \
+    "/./././././././././././././././././././././././././././long/cgroup.procs"
+
+static volatile long table_unshare_first, table_unshare_last;
+static volatile long table_unshare_closed, table_unshare_read, table_unshare_done;
+
+/* In a thread: close a range with CLOSE_RANGE_UNSHARE, then read fd 10000. */
+static void table_unshare_run(void)
+{
+    char buffer[8];
+    table_unshare_closed = call3(436, table_unshare_first, table_unshare_last, 2);
+    table_unshare_read = call3(0, 10000, (word)buffer, sizeof buffer);
+    table_unshare_done = 1;
+}
+
 /* GINUX_FIXTURE: FILE-METHOD=UID:GID, or the error the call returned. */
 static void print_owner(const char *file, const char *method, long result,
                         unsigned int uid, unsigned int gid)
@@ -3145,6 +3247,150 @@ long native_fixture_main(const word *stack)
         print_result("GINUX_FIXTURE: deferred-holder-status=",
                      waited == holder ? (status >> 8) & 0xff : -1);
         return 0;
+    }
+    case '>': {
+        /* A thread that is not its group's leader execs: Linux kills the
+         * other threads and the new program goes on as the leader. A child
+         * process does it first, so that its parent can give up waiting. The
+         * exec runs this scenario again with "held" or "after-exec". */
+        const char *argument = stack[0] > 1 ? (const char *)stack[2] : "";
+        if (*argument == 'h') return 9;
+        if (*argument == 'a') {
+            char version[8];
+            long self = call3(39, 0, 0, 0);
+            print_result("GINUX_FIXTURE: thread-exec-pid=", self);
+            print_result("GINUX_FIXTURE: thread-exec-tid=", call3(186, 0, 0, 0));
+            print_result("GINUX_FIXTURE: thread-exec-ppid=", call3(110, 0, 0, 0));
+            print_result("GINUX_FIXTURE: thread-exec-virtual-read=",
+                         call3(0, 10001, (word)version, sizeof version));
+            print_result("GINUX_FIXTURE: thread-exec-leader-virtual-read=",
+                         call3(0, 10000, (word)version, sizeof version));
+            /* The inherited virtual descriptor is listed under
+             * /proc/self/fd and can be reached through it. */
+            print_result("GINUX_FIXTURE: thread-exec-fd-link=",
+                         call3(21, (word)"/proc/self/fd/10000", 0, 0));
+            print_result("GINUX_FIXTURE: thread-exec-open=",
+                         call3(2, (word)"/scenario", 0, 0) >= 0);
+            print_result("GINUX_FIXTURE: thread-exec-mkdir=",
+                         call3(83, (word)(self == 1 ? "/tmp/thread-exec-init"
+                                                    : "/tmp/thread-exec-child"), 0755, 0));
+            return self == 1 ? 0 : 7;
+        }
+        const word thread = 0x50f00; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
+        word stacks = call6(9, 0, 32768, 3, 0x22, -1, 0);
+        static volatile long unused;
+
+        long child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            native_thread_call(thread, stacks + 16384, 202, (word)&thread_exec_idle,
+                               0 /* FUTEX_WAIT */, &unused);
+            print_result("GINUX_FIXTURE: thread-exec-idle=",
+                         thread_exec_blocked(&thread_exec_idle));
+            return thread_exec_from_thread(stacks + 32768, "after-exec");
+        }
+        long status = thread_exec_wait(child);
+        print_result("GINUX_FIXTURE: thread-exec-child-status=", status);
+        if (status != 7) return 1;
+
+        /* The exec also ends a thread whose call waits in the supervisor: the
+         * open of a FIFO holds the filesystem read lease and a mkdir is
+         * deferred behind it. */
+        call3(133, (word)"/tmp/thread-exec-gate", 0010600, 0);
+        int ready_pipe[2] = {-1, -1};
+        if (call3(293, (word)ready_pipe, 0, 0) < 0) return 96;
+        long holder = call3(57, 0, 0, 0);
+        if (holder == 0) {
+            char mark = 'r';
+            call3(3, ready_pipe[0], 0, 0);
+            call3(1, ready_pipe[1], (word)&mark, 1);
+            call3(3, ready_pipe[1], 0, 0);
+            call3(231, call3(2, (word)"/tmp/thread-exec-gate", 0, 0) < 0, 0, 0);
+        }
+        char mark = 0;
+        call3(3, ready_pipe[1], 0, 0);
+        call3(0, ready_pipe[0], (word)&mark, 1);
+        call3(3, ready_pipe[0], 0, 0);
+        /* Give the holder time to enter its blocking FIFO open after signaling. */
+        thread_exec_sleep(200);
+        child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            static volatile long mkdir_done;
+            mkdir_done = 1;
+            native_thread_call(thread, stacks + 16384, 83, (word)"/tmp/thread-exec-deferred",
+                               0755, &mkdir_done);
+            thread_exec_sleep(200);
+            /* Fail the child if mkdir completed (0 or error) instead of being deferred. */
+            if (mkdir_done != 1) return 97;
+            return thread_exec_from_thread(stacks + 32768, "held");
+        }
+        status = thread_exec_wait(child);
+        print_result("GINUX_FIXTURE: thread-exec-deferred-status=", status);
+        if (status != 9) return 1;
+        call3(2, (word)"/tmp/thread-exec-gate", 1 /* O_WRONLY */, 0);
+        print_result("GINUX_FIXTURE: thread-exec-holder-status=", thread_exec_wait(holder));
+
+        /* The same from the instance's first process. */
+        return thread_exec_from_thread(stacks + 32768, "after-exec");
+    }
+    case '(': {
+        /* Virtual kernel descriptors belong to the descriptor table:
+         * /proc/self/fd reaches them, and a thread that leaves the shared
+         * table with close_range(CLOSE_RANGE_UNSHARE) keeps a copy of them
+         * and closes only its own. */
+        long version = call3(2, (word)"/proc/version", 0, 0);
+        print_result("GINUX_FIXTURE: table-virtual-open=", version);
+        print_result("GINUX_FIXTURE: table-fd-link-access=",
+                     call3(21, (word)"/proc/self/fd/10000", 0, 0));
+        print_result("GINUX_FIXTURE: table-fd-link-open=",
+                     call3(2, (word)"/proc/self/fd/10000", 0, 0) >= 0);
+        word stack = call6(9, 0, 16384, 3, 0x22, -1, 0);
+        const word thread = 0x50f00; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
+        char buffer[8];
+        /* Unshares, closing nothing it holds: the copy still reads 10000. */
+        table_unshare_first = 3;
+        table_unshare_last = 3;
+        table_unshare_done = 0;
+        native_thread_entry(thread, stack + 16384, table_unshare_run);
+        for (int at = 0; !table_unshare_done && at < 1000; ++at) thread_exec_sleep(10);
+        print_result("GINUX_FIXTURE: table-unshare-close=", table_unshare_closed);
+        print_result("GINUX_FIXTURE: table-unshare-copy-read=", table_unshare_read);
+        /* A host cgroup.procs descriptor this thread opened (the path is too
+         * long for the virtual tree) keeps its emulated writes when another
+         * thread closes the same number in a table of its own. */
+        long procs = call4(257, (word)-100, (word)TABLE_LONG_CGROUP_PROCS, 0 /* O_RDONLY */, 0);
+        print_result("GINUX_FIXTURE: table-cgroup-open-ok=", procs >= 0);
+        table_unshare_first = procs;
+        table_unshare_last = procs;
+        table_unshare_done = 0;
+        native_thread_entry(thread, stack + 16384, table_unshare_run);
+        for (int at = 0; !table_unshare_done && at < 1000; ++at) thread_exec_sleep(10);
+        print_result("GINUX_FIXTURE: table-unshare-close=", table_unshare_closed);
+        print_result("GINUX_FIXTURE: table-leader-read=",
+                     call3(0, version, (word)buffer, sizeof buffer));
+        print_result("GINUX_FIXTURE: table-leader-cgroup-write=",
+                     call3(1, procs, (word)"0\n", 2));
+        return 0;
+    }
+    case ')': {
+        /* A close-on-exec cgroup.procs descriptor is closed by exec, so a
+         * plain file that later takes its number is written for real. */
+        const char *argument = stack[0] > 1 ? (const char *)stack[2] : "";
+        if (*argument == 'a') {
+            long file = call3(2, (word)"/tmp/cloexec-probe", 02 | 0100 /* O_RDWR|O_CREAT */, 0644);
+            print_result("GINUX_FIXTURE: cloexec-probe-fd=", file);
+            print_result("GINUX_FIXTURE: cloexec-probe-write=", call3(1, file, (word)"abc", 3));
+            return 0;
+        }
+        /* The new program opens /scenario first. A close-on-exec filler
+         * below the cgroup.procs descriptor gives it that number, so the
+         * probe gets the cgroup.procs one. */
+        call3(2, (word)"/scenario", 02000000 /* O_CLOEXEC */, 0);
+        long procs = call4(257, (word)-100, (word)TABLE_LONG_CGROUP_PROCS,
+                           02000000 /* O_CLOEXEC */, 0);
+        print_result("GINUX_FIXTURE: cloexec-cgroup-fd=", procs);
+        const char *argv[] = {"/usr/bin/bash", "after-exec", 0};
+        call3(59, (word)argv[0], (word)argv, 0);
+        return 1;
     }
     default:
         return 81;
