@@ -494,7 +494,7 @@ test-launch:
 	python3 scripts/test-launch.py $(GINUX) .artifacts/launch/launch-fixture
 
 # A managed task killed while Ginux holds one of its stops must end only that
-# task. Not yet part of test-native-supervision: current main fails it.
+# task. CI runs it as its own job: the full matrix takes several minutes.
 test-native-kill-at-stop:
 	python3 scripts/test-native-kill-at-stop.py $(GINUX) .artifacts/launch/kill-at-stop-fixture
 

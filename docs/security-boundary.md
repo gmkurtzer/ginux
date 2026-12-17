@@ -76,18 +76,30 @@ traceability record is [filesystem-mediation.md](filesystem-mediation.md).
 
 ### Availability limitation
 
-Unprivileged code inside an instance can terminate the instance in both
-paranoid and the default selective dispatch. A managed task can die while the
-balanced native supervisor holds one of its stops: a sibling's fatal signal or
-`exit_group` kills every thread of the group, including one whose stop Ginux
-is handling, and a kill from outside does the same. The supervisor's next
-ptrace request on that task then fails, and the supervisor treats the failure
-as supervision loss and fails the instance closed. This is an availability
-defect, not a confidentiality or integrity one: the instance stops rather than
-running unsupervised. `make test-native-kill-at-stop` kills a task at each
-ptrace request Ginux makes on it in the entry, exit, path, Unix-send, and
-clone3 lanes; on current `main` every one of those kills terminates the
-instance.
+A managed task can die while the balanced native supervisor holds one of its
+stops: a sibling's fatal signal or `exit_group` kills every thread of the
+group, including one whose stop Ginux is handling, and a kill from outside
+does the same. The supervisor's next ptrace request on that task then fails.
+When it confirms the task was killed out of the stop, the supervisor drops the
+stop and waits for the death report, so the death ends only that task; a
+failed request on a task still in its stop fails the instance closed.
+
+Unprivileged code inside an instance can still terminate the instance, in both
+paranoid and the default selective dispatch, through the cases that keep
+failing closed while replay snapshots are created per call:
+
+- a task killed during a clone3 replay, whatever its address space;
+- a thread killed during a path replay, even when its whole thread group dies
+  with it;
+- a parent killed at the stop that reports its new child.
+
+This is an availability defect, not a confidentiality or integrity one: the
+instance stops rather than running unsupervised. Separately, a vfork child
+killed during a path or Unix-send replay leaves its read-only replay snapshot
+mapped in its blocked parent's address space. `make test-native-kill-at-stop`
+kills a task at each ptrace request Ginux makes on it in the entry, exit,
+path, Unix-send, and clone3 lanes and reports these cases as known
+limitations; every other kill must leave the instance running.
 
 ## Trusted and excluded components
 
