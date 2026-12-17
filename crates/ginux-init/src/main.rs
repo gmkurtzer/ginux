@@ -43,20 +43,20 @@ use crate::process_hooks::{
     SYS_PIPE2, SYS_READ, SYS_RSEQ, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS,
 };
 use crate::supervisor::{
-    descriptor_object_id, exit_process, install_trace_filter, line, managed_host_identity, ptrace,
-    read_tracee_word, standard_stream_refusal, stopped, syscall0, syscall1, syscall2, syscall3,
-    syscall4, syscall5, syscall6, virtual_sysinfo, wait, write_all, write_i64, write_u64, UserRegs,
-    AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EBADF, ECHILD, EINVAL, EMFILE, ENOSYS,
-    EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS, PTRACE_CONT, PTRACE_EVENT_EXEC,
-    PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG, PTRACE_GETREGS, PTRACE_KILL,
-    PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK, PTRACE_O_TRACESECCOMP,
-    PTRACE_O_TRACESYSGOOD, PTRACE_PEEKTEXT, PTRACE_POKETEXT, PTRACE_SETOPTIONS, PTRACE_SETREGS,
-    PTRACE_SYSCALL, PTRACE_SYSEMU, PTRACE_TRACEME, SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGSTOP,
-    SIGTERM, SIGTSTP, SIG_BLOCK, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_CLOSE_HOST,
-    SYS_EXECVE, SYS_EXIT_HOST, SYS_FORK, SYS_FSTAT, SYS_FSYNC, SYS_KILL, SYS_OPENAT_HOST,
-    SYS_PAUSE, SYS_PIDFD_GETFD, SYS_PIDFD_OPEN, SYS_PRCTL, SYS_PREAD64, SYS_PTRACE, SYS_PWRITE64,
-    SYS_READ_HOST, SYS_RT_SIGPROCMASK, SYS_SETGID, SYS_SETGROUPS, SYS_SETUID, SYS_SIGNALFD4,
-    SYS_WAIT4, SYS_WRITE_HOST, VIRTUAL_PID,
+    descriptor_object_id, exit_process, host_root_is_real, install_trace_filter, line,
+    managed_host_identity, ptrace, read_tracee_word, standard_stream_refusal, stopped, syscall0,
+    syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, virtual_sysinfo, wait, write_all,
+    write_i64, write_u64, UserRegs, AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EBADF,
+    ECHILD, EINVAL, EMFILE, ENOSYS, EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS,
+    PTRACE_CONT, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG,
+    PTRACE_GETREGS, PTRACE_KILL, PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK,
+    PTRACE_O_TRACESECCOMP, PTRACE_O_TRACESYSGOOD, PTRACE_PEEKTEXT, PTRACE_POKETEXT,
+    PTRACE_SETOPTIONS, PTRACE_SETREGS, PTRACE_SYSCALL, PTRACE_SYSEMU, PTRACE_TRACEME, SIGCHLD,
+    SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIG_BLOCK, SYS_CHDIR, SYS_CHROOT,
+    SYS_CLOCK_GETTIME, SYS_CLOSE_HOST, SYS_EXECVE, SYS_EXIT_HOST, SYS_FORK, SYS_FSTAT, SYS_FSYNC,
+    SYS_KILL, SYS_OPENAT_HOST, SYS_PAUSE, SYS_PIDFD_GETFD, SYS_PIDFD_OPEN, SYS_PRCTL, SYS_PREAD64,
+    SYS_PTRACE, SYS_PWRITE64, SYS_READ_HOST, SYS_RT_SIGPROCMASK, SYS_SETGID, SYS_SETGROUPS,
+    SYS_SETUID, SYS_SIGNALFD4, SYS_WAIT4, SYS_WRITE_HOST, VIRTUAL_PID,
 };
 use crate::supervisor::{fault_errno, write_tracee_bytes as write_tracee_bytes_result, EFAULT};
 use ginux_devices::{
@@ -3166,6 +3166,9 @@ fn native_main(
     mode: usize,
     hook_index: Option<usize>,
 ) -> ! {
+    // `host_root_is_real` caches its answer; read it here, where `/proc` is
+    // still reachable. The tracee asks again after `chroot`, where it is not.
+    let _ = host_root_is_real();
     let config = load_config(config_path);
     let contract = config
         .effective_contract()
@@ -3234,6 +3237,65 @@ fn native_main(
         hook_index.is_some(),
         direct_yield,
     )
+}
+
+/// Shed every capability the task holds.
+///
+/// Dropping to an unprivileged uid clears capabilities as a side effect, so
+/// a host-root launch ends with none. A namespaced root has no uid to drop
+/// to, and would otherwise keep the full namespaced set: `CapEff` of
+/// `000001ffffffffff` against `0000000000000000` for the same workload. The
+/// difference is not theoretical -- `console-getty` asks for `TTYVHangup`,
+/// which needs `CAP_SYS_TTY_CONFIG`; where that harmlessly fails for an
+/// unprivileged instance it succeeds for a namespaced-root one and hangs up
+/// the console out from under `agetty`.
+///
+/// The bounding set goes first, while `CAP_SETPCAP` is still held.
+fn native_drop_capabilities() -> bool {
+    const SYS_CAPSET: usize = 126;
+    const PR_CAPBSET_DROP: usize = 24;
+    const CAP_LAST_CAP: usize = 40;
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    for capability in 0..=CAP_LAST_CAP {
+        // A capability already absent reports EINVAL or EPERM; only the
+        // final state matters, which capset below makes authoritative.
+        let _ = unsafe { syscall5(SYS_PRCTL, PR_CAPBSET_DROP, capability, 0, 0, 0) };
+    }
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [
+        CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+        CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    let cleared = unsafe {
+        syscall2(
+            SYS_CAPSET,
+            &header as *const _ as usize,
+            data.as_ptr() as usize,
+        )
+    };
+    cleared >= 0
 }
 
 fn native_tracee(
@@ -3313,6 +3375,10 @@ fn native_tracee(
         if unsafe { syscall1(SYS_SETUID, host_identity.uid) } < 0 {
             native_tracee_setup_fail(125);
         }
+    }
+    // After chroot, which needs CAP_SYS_CHROOT, and after any uid change.
+    if !native_drop_capabilities() {
+        native_tracee_setup_fail(129);
     }
     if unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
         native_tracee_setup_fail(126);

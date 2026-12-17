@@ -5,6 +5,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -310,6 +311,37 @@ fn helper_path() -> OsString {
     })
 }
 
+/// Whether the helper runs directly instead of through `sudo`.
+///
+/// `GINUX_UNPRIVILEGED` selects a deployment the caller already has rights
+/// over: a state root it owns, or a user namespace in which it is root. The
+/// helper needs no escalation there, and `sudo` would be actively harmful,
+/// because its `env_reset` discards the `GINUX_*` settings that describe
+/// where that deployment lives.
+///
+/// Running as root is the same situation arrived at differently, so it takes
+/// the same path.
+fn helper_runs_directly() -> bool {
+    if let Some(value) = env::var_os("GINUX_UNPRIVILEGED") {
+        if !value.is_empty() && value != "0" {
+            return true;
+        }
+    }
+    fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid() == 0)
+        .unwrap_or(false)
+}
+
+/// The helper invocation, escalated only when it has to be.
+fn helper_command() -> Command {
+    if helper_runs_directly() {
+        return Command::new(helper_path());
+    }
+    let mut command = Command::new("sudo");
+    command.arg(helper_path());
+    command
+}
+
 fn deployment_arguments(args: &DeploymentArgs) -> Vec<OsString> {
     let mut output = Vec::new();
     for value in &args.overrides {
@@ -350,8 +382,7 @@ where
     S: AsRef<OsStr>,
 {
     status_code(
-        Command::new("sudo")
-            .arg(helper_path())
+        helper_command()
             .args(["--protocol", HELPER_PROTOCOL, command])
             .args(arguments),
     )
@@ -397,8 +428,7 @@ fn current_identity(flag: &str) -> Result<String, String> {
 fn attach_instance(name: &str) -> Result<i32, String> {
     let uid = current_identity("-u")?;
     let gid = current_identity("-g")?;
-    let status = Command::new("sudo")
-        .arg(helper_path())
+    let status = helper_command()
         .args([
             "--protocol",
             HELPER_PROTOCOL,
@@ -434,8 +464,7 @@ fn edit_instance(name: &str) -> Result<i32, String> {
 fn edit_instance_at(name: &str, path: &Path) -> Result<i32, String> {
     let file = fs::File::create_new(path)
         .map_err(|error| format!("unable to create temporary recipe: {error}"))?;
-    let export = Command::new("sudo")
-        .arg(helper_path())
+    let export = helper_command()
         .args(["--protocol", HELPER_PROTOCOL, "export", name])
         .stdout(Stdio::from(file))
         .status()

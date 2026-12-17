@@ -130,6 +130,7 @@ pub fn install_trace_filter(direct_yield: bool) -> isize {
     } else {
         SECCOMP_RET_USER_NOTIF
     };
+    #[allow(clippy::useless_transmute)]
     let paranoid_filter = [
         SockFilter {
             code: BPF_LD_W_ABS,
@@ -195,9 +196,101 @@ pub fn install_trace_filter(direct_yield: bool) -> isize {
 
 /// Select the real host identity for managed code. Virtual credentials are
 /// maintained separately by Ginux and never derive authority from this value.
+/// Whether this process holds host root, as opposed to a root that exists
+/// only inside a user namespace.
+///
+/// The initial user namespace always maps the whole identity space as
+/// `0 0 4294967295`. Any other mapping means `uid 0` is namespaced: it holds
+/// no authority over the host, the host's `nobody` is usually not even mapped,
+/// and there is nothing to drop to. A nested namespace that does map the full
+/// range could only have been created by real root, so treating that as host
+/// root is the safe reading.
+///
+/// Cached, because it is consulted again after `chroot`, where `/proc` is no
+/// longer reachable. An unreadable map answers "host root", so an unknown
+/// environment still drops privilege.
+const HOST_ROOT_UNKNOWN: u8 = 0;
+const HOST_ROOT_REAL: u8 = 1;
+const HOST_ROOT_NAMESPACED: u8 = 2;
+static HOST_ROOT: AtomicU8 = AtomicU8::new(HOST_ROOT_UNKNOWN);
+
+pub fn host_root_is_real() -> bool {
+    match HOST_ROOT.load(Ordering::Relaxed) {
+        HOST_ROOT_REAL => return true,
+        HOST_ROOT_NAMESPACED => return false,
+        _ => {}
+    }
+    let answer = if initial_user_namespace() {
+        HOST_ROOT_REAL
+    } else {
+        HOST_ROOT_NAMESPACED
+    };
+    HOST_ROOT.store(answer, Ordering::Relaxed);
+    answer == HOST_ROOT_REAL
+}
+
+fn initial_user_namespace() -> bool {
+    const PATH: &[u8] = b"/proc/self/uid_map\0";
+    const AT_FDCWD_HOST: usize = (-100_isize) as usize;
+    let fd = unsafe { syscall4(SYS_OPENAT_HOST, AT_FDCWD_HOST, PATH.as_ptr() as usize, 0, 0) };
+    if fd < 0 {
+        return true;
+    }
+    let mut buffer = [0u8; 128];
+    let read = unsafe {
+        syscall3(
+            SYS_READ_HOST,
+            fd as usize,
+            buffer.as_mut_ptr() as usize,
+            buffer.len(),
+        )
+    };
+    let _ = unsafe { syscall1(SYS_CLOSE_HOST, fd as usize) };
+    if read <= 0 {
+        return true;
+    }
+    let mut fields = [0u64; 3];
+    let mut found = 0usize;
+    let mut index = 0usize;
+    let bytes = &buffer[..read as usize];
+    while index < bytes.len() && found < 3 {
+        if bytes[index] == b'\n' {
+            break;
+        }
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let mut value = 0u64;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            let Some(scaled) = value.checked_mul(10) else {
+                return true;
+            };
+            let Some(next) = scaled.checked_add((bytes[index] - b'0') as u64) else {
+                return true;
+            };
+            value = next;
+            index += 1;
+        }
+        fields[found] = value;
+        found += 1;
+    }
+    found == 3 && fields[0] == 0 && fields[1] == 0 && fields[2] == u32::MAX as u64
+}
+
 pub fn managed_host_identity() -> ManagedHostIdentity {
     let uid = unsafe { syscall0(SYS_GETUID) } as usize;
     let gid = unsafe { syscall0(SYS_GETGID) } as usize;
+    if uid == 0 && !host_root_is_real() {
+        // Root inside a user namespace. It already holds no host authority,
+        // and the identity it would drop to is typically not mapped at all,
+        // so the drop would fail rather than reduce anything.
+        return ManagedHostIdentity {
+            uid,
+            gid,
+            drop_root: false,
+        };
+    }
     if uid == 0 {
         ManagedHostIdentity {
             uid: HOST_NOBODY_UID,
