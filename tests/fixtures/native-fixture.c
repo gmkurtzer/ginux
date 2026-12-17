@@ -808,12 +808,226 @@ static void session_thread(void)
     session_id = call3(124, 0, 0, 0);
 }
 
+/* The number the next descriptor of this process gets. */
+static long next_descriptor(void)
+{
+    long fd = call3(32, 1, 0, 0);
+    call3(3, fd, 0, 0);
+    return fd;
+}
+
+/* struct msghdr and struct mmsghdr as words: the header is name, name
+ * length, iov, iov count, control, control length, flags. */
+static char rights_data[8];
+static word rights_iov[2] = {(word)rights_data, 1};
+static word rights_control[8];
+static volatile int rights_stop, rights_thread[2];
+static volatile long rights_failures, rights_received;
+static int rights_pair[2];
+
+static void rights_message(word *header, word control)
+{
+    for (int at = 0; at < 8; ++at) header[at] = 0;
+    header[2] = (word)rights_iov;
+    header[3] = 1;
+    header[4] = control;
+    header[5] = control ? 24 : 0;
+}
+
+/* The calls that depend on the descriptor limit. A signal without a handler
+ * makes poll go on as restart_syscall. */
+static void rights_use_limit(void)
+{
+    while (!rights_stop) {
+        struct { int fd; short events, revents; } entry = {1, 0, 0};
+        long fd = call3(41, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0);
+        long file = call3(2, (word)"/scenario", 0, 0);
+        if (fd < 0 || call3(3, fd, 0, 0) != 0 || file < 0 || call3(3, file, 0, 0) != 0
+            || call3(7, (word)&entry, 1, 5) < 0)
+            ++rights_failures;
+    }
+}
+
+static void rights_signal(void)
+{
+    word process = call3(39, 0, 0, 0);
+    while (!rights_stop) call3(62, process, 28 /* SIGWINCH */, 0);
+}
+
+static void rights_receive(void)
+{
+    word message[8];
+    rights_message(message, 0);
+    rights_received = call3(47, rights_pair[0], (word)message, 0);
+}
+
+static void rights_start(int slot, word flags, void (*entry)(void))
+{
+    word thread = call6(9, 0, 16384, 3, 0x22, -1, 0);
+    rights_stop = 0;
+    rights_thread[slot] = 1;
+    /* VM|FS|SIGHAND|THREAD|SYSVSEM|CHILD_CLEARTID, and FILES when asked */
+    native_thread_run(0x250b00 | flags, thread + 16384, (word)&rights_thread[slot], entry);
+}
+
+static void rights_join(void)
+{
+    rights_stop = 1;
+    identity_join_thread(&rights_thread[0]);
+    identity_join_thread(&rights_thread[1]);
+}
+
+/* A host peer sends one byte and one descriptor for each "1". However the
+ * program arranges the message, none of them may become a descriptor of it. */
+static volatile long rights_handler_open_ok;
+
+static void rights_sigusr1_handler(int signal)
+{
+    (void)signal;
+    long fd = call3(2, (word)"/scenario", 0, 0);
+    rights_handler_open_ok = fd >= 0;
+    if (fd >= 0) call3(3, fd, 0, 0);
+}
+
+static long receive_rights(void)
+{
+    static const struct { unsigned short family; char path[108]; } server =
+        {1, "/tmp/received-rights.sock"};
+    word message[16], error, length = sizeof error;
+    long peer = call3(41, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0);
+    long first = next_descriptor();
+    if (call3(42, peer, (word)&server, sizeof server) < 0) return 94;
+
+    /* The kernel cannot store the result in the second, read-only header. */
+    word pages = call6(9, 0, 8192, 3, 0x22, -1, 0);
+    word *pair = (word *)(pages + 4096 - 64);
+    rights_message(pair, 0);
+    rights_message(pair + 8, (word)rights_control);
+    call3(10, pages + 4096, 4096, 1 /* PROT_READ */);
+    call3(1, peer, (word)"11", 2);
+    print_result("GINUX_FIXTURE: second-header=", call5(299, peer, (word)pair, 2, 0, 0));
+    print_result("GINUX_FIXTURE: second-header-kept=", next_descriptor() - first);
+    call5(55, peer, 1 /* SOL_SOCKET */, 4 /* SO_ERROR */, (word)&error, (word)&length);
+
+    /* The kernel stores the control length and flags over the length and level
+     * of the control message it has just written. */
+    rights_message(message, 0);
+    message[4] = (word)&message[5];
+    message[5] = 24;
+    first = next_descriptor();
+    call3(1, peer, (word)"1", 1);
+    print_result("GINUX_FIXTURE: overlapping-control=", call3(47, peer, (word)message, 0));
+    print_result("GINUX_FIXTURE: overlapping-control-kept=", next_descriptor() - first);
+
+    /* Other threads still open descriptors and poll, with this descriptor
+     * table and with their own. The signals are for the first one. */
+    word blocked = 1UL << 27 /* SIGWINCH */;
+    rights_message(message, (word)rights_control);
+    for (int round = 0; round < 6; ++round) {
+        call4(14, 1 /* SIG_UNBLOCK */, (word)&blocked, 0, 8);
+        rights_start(0, round % 2 ? 0 : 0x400 /* CLONE_FILES */, rights_use_limit);
+        call4(14, 0 /* SIG_BLOCK */, (word)&blocked, 0, 8);
+        rights_start(1, 0x400, rights_signal);
+        for (int receive = 0; receive < 500; ++receive)
+            call3(47, peer, (word)message, 0x40 /* MSG_DONTWAIT */);
+        rights_join();
+    }
+    print_result("GINUX_FIXTURE: limit-failures=", rights_failures);
+
+    call4(53, 1, 2 /* SOCK_DGRAM */, 0, (word)rights_pair);
+    /* A truncated non-rights control message (SO_TIMESTAMPNS fills 32 bytes of
+     * a 48-byte buffer so SO_PASSCRED is truncated with 16 bytes left) must not
+     * be mistaken for refused SCM_RIGHTS. */
+    {
+        int one = 1, pair_trunc[2] = {-1, -1};
+        call4(53, 1, 2 /* SOCK_DGRAM */, 0, (word)pair_trunc);
+        call5(54, pair_trunc[0], 1 /* SOL_SOCKET */, 35 /* SO_TIMESTAMPNS */, (word)&one, 4);
+        call5(54, pair_trunc[0], 1 /* SOL_SOCKET */, 16 /* SO_PASSCRED */, (word)&one, 4);
+        call3(1, pair_trunc[1], (word)"t", 1);
+        rights_message(message, (word)rights_control);
+        message[5] = 48;
+        print_result("GINUX_FIXTURE: truncated-control=", call3(47, pair_trunc[0], (word)message, 0));
+        call3(3, pair_trunc[0], 0, 0);
+        call3(3, pair_trunc[1], 0, 0);
+    }
+    /* A non-AF_UNIX receive on an unshared descriptor table skips lowering
+     * RLIMIT_NOFILE and must leave open() working afterward. */
+    {
+        long udp = call3(41, 2 /* AF_INET */, 2 /* SOCK_DGRAM */, 0);
+        long open_ok = 1;
+        if (udp >= 0) {
+            rights_message(message, (word)rights_control);
+            call3(47, udp, (word)message, 0x40 /* MSG_DONTWAIT */);
+            long probe = call3(2, (word)"/scenario", 0, 0);
+            open_ok = probe >= 0;
+            if (probe >= 0) call3(3, probe, 0, 0);
+            call3(3, udp, 0, 0);
+        }
+        print_result("GINUX_FIXTURE: non-unix-open-after-recvmsg=", open_ok);
+    }
+    /* With SO_PASSPIDFD and a 24-byte control buffer, scm_recv_unix writes the
+     * 24-byte SCM_PIDFD (-EMFILE) message after scm_detach_fds fails, so
+     * refused_rights must still return EPERM. */
+    {
+        int one = 1;
+        first = next_descriptor();
+        long enabled = call5(54, peer, 1 /* SOL_SOCKET */, 76 /* SO_PASSPIDFD */, (word)&one, 4);
+        if (enabled == 0) {
+            rights_message(message, (word)rights_control);
+            message[5] = 24;
+            call3(1, peer, (word)"1", 1);
+            print_result("GINUX_FIXTURE: passpidfd-rights=", call3(47, peer, (word)message, 0));
+            print_result("GINUX_FIXTURE: passpidfd-rights-kept=", next_descriptor() - first);
+        } else {
+            print_result("GINUX_FIXTURE: passpidfd-rights=", -1);
+            print_result("GINUX_FIXTURE: passpidfd-rights-kept=", 0);
+        }
+    }
+    /* A thread with its own descriptor table receives meanwhile: this one can
+     * still send to it, and its exec ends the second receive. */
+    rights_start(0, 0, rights_receive);
+    call3(7, 0, 0, 100);
+    call3(1, rights_pair[1], (word)"x", 1);
+    rights_join();
+    print_result("GINUX_FIXTURE: own-table-receive=", rights_received);
+    /* A signal interrupting a blocking recvmsg must run its handler with the
+     * descriptor limit already restored so open() inside the handler works. */
+    {
+        struct { word handler, flags, restorer, mask; } action = {
+            (word)rights_sigusr1_handler, 0x04000000 /* SA_RESTORER */, (word)sigchld_restorer, 0};
+        call4(13, 10 /* SIGUSR1 */, (word)&action, 0, 8);
+        long me = call3(39, 0, 0, 0), child = call3(57, 0, 0, 0);
+        if (child == 0) {
+            for (int attempt = 0; attempt < 200; ++attempt) {
+                call3(7, 0, 0, 50);
+                if (call3(62, me, 10 /* SIGUSR1 */, 0) < 0) break;
+            }
+            call3(231, 0, 0, 0);
+        }
+        int status = 0;
+        rights_message(message, (word)rights_control);
+        long interrupted = call3(47, rights_pair[0], (word)message, 0);
+        call3(62, child, 9 /* SIGKILL */, 0);
+        call4(61, child, (word)&status, 0, 0);
+        print_result("GINUX_FIXTURE: interrupted-recvmsg=", interrupted);
+        print_result("GINUX_FIXTURE: handler-limit-restored=", rights_handler_open_ok);
+    }
+    rights_start(0, 0, rights_receive);
+    call3(7, 0, 0, 100);
+    word exec_argv[] = {(word)"/usr/bin/bash", (word)"after-exec", 0}, none = 0;
+    return call3(59, exec_argv[0], (word)exec_argv, (word)&none);
+}
+
 long native_fixture_main(const word *stack)
 {
     char scenario[16] = {0};
     long fd = call3(2, (word)"/scenario", 0, 0);
     if (fd < 0 || call3(0, fd, (word)scenario, sizeof scenario - 1) <= 0) return 80;
     switch (scenario[0]) {
+    case '|':
+        if (stack[0] == 1) return receive_rights();
+        print_result("GINUX_FIXTURE: exec-beside-receive=", 1);
+        return 0;
     case 'X': {
         /* Deterministic FS-T02 namespace commit window. The reader blocks in
          * a FIFO open while holding a shared namespace generation. After the
@@ -1480,8 +1694,8 @@ long native_fixture_main(const word *stack)
     }
     case 'I': {
         /* A host peer may attach descriptors to an otherwise ordinary Unix
-         * stream. Ginux must reclaim every installed descriptor and report
-         * EPERM before this task resumes after recvmsg or recvmmsg. */
+         * stream. None may be installed, and recvmsg and recvmmsg report
+         * EPERM. */
         struct local_address { unsigned short family; char path[108]; };
         struct iovec { void *base; word length; };
         struct message {
@@ -1501,13 +1715,11 @@ long native_fixture_main(const word *stack)
         if (receiver < 0
             || call3(42, receiver, (word)&server, sizeof server) < 0
             || call3(1, receiver, (word)"1", 1) != 1) return 94;
+        long first = next_descriptor();
         long received = call3(47, receiver, (word)&message, 0);
-        int *passed = (int *)((char *)control + 16);
         print_result("GINUX_FIXTURE: inbound-rights-recvmsg=", received);
         print_result("GINUX_FIXTURE: inbound-rights-recvmsg-closed=",
-                     received == -1 && message.control_length >= 24
-                     && call3(72, passed[0], 1 /* F_GETFD */, 0) == -9
-                     && call3(72, passed[1], 1, 0) == -9);
+                     received == -1 && next_descriptor() == first);
 
         for (word index = 0; index < sizeof control / sizeof control[0]; ++index)
             control[index] = 0;
@@ -1515,48 +1727,9 @@ long native_fixture_main(const word *stack)
         struct multimessage multiple = {message, 0, 0};
         if (call3(1, receiver, (word)"2", 1) != 1) return 95;
         received = call5(299, receiver, (word)&multiple, 1, 0, 0);
-        passed = (int *)((char *)control + 16);
         print_result("GINUX_FIXTURE: inbound-rights-recvmmsg=", received);
         print_result("GINUX_FIXTURE: inbound-rights-recvmmsg-closed=",
-                     received == -1 && multiple.message.control_length >= 24
-                     && call3(72, passed[0], 1 /* F_GETFD */, 0) == -9);
-        return 0;
-    }
-    case 'J': {
-        /* A signal queued while Ginux closes denied inbound SCM_RIGHTS must
-         * run only after every received fd is closed and recvmsg is restored. */
-        struct local_address { unsigned short family; char path[108]; };
-        struct iovec { void *base; word length; };
-        struct message {
-            void *name; unsigned name_length, name_padding;
-            struct iovec *iov; word iov_count;
-            void *control; word control_length;
-            unsigned flags, flags_padding;
-        };
-        static struct local_address server = {1, "/tmp/inbound-rights.sock"};
-        char payload = 0;
-        struct iovec iov = {&payload, 1};
-        word control[16] = {0};
-        struct message message = {0, 0, 0, &iov, 1,
-                                  control, sizeof control, 0, 0};
-        struct { word handler, flags, restorer, mask; } action = {
-            (word)replay_signal_handler, 0x04000004 /* SA_RESTORER | SA_SIGINFO */,
-            (word)sigchld_restorer, 0};
-        long receiver = call3(41, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0);
-        if (receiver < 0
-            || call3(42, receiver, (word)&server, sizeof server) < 0
-            || call4(13, 10, (word)&action, 0, 8) != 0
-            || call3(1, receiver, (word)"1", 1) != 1) return 94;
-        print_result("GINUX_FIXTURE: replay-signal-context=", (word)replay_signal_context);
-        print_result("GINUX_FIXTURE: replay-signal-ready=", 1);
-        long received = call3(47, receiver, (word)&message, 0);
-        int *passed = (int *)((char *)control + 16);
-        print_result("GINUX_FIXTURE: inbound-rights-signal-recvmsg=", received);
-        print_result("GINUX_FIXTURE: inbound-rights-signal-closed=",
-                     received == -1 && message.control_length >= 24
-                     && call3(72, passed[0], 1 /* F_GETFD */, 0) == -9
-                     && call3(72, passed[1], 1, 0) == -9);
-        print_replay_signal(receiver, (word)&message);
+                     received == -1 && next_descriptor() == first);
         return 0;
     }
     case 'U': {

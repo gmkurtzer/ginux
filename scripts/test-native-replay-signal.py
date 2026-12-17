@@ -20,13 +20,11 @@ signal. No test hook, host target, timing-based race, or replacement runtime
 is used.
 """
 import ctypes
-import array
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
-import socket
 import struct
 import sys
 import tempfile
@@ -66,10 +64,6 @@ def sendmsg_replay(regs):
             and NETWORK_BASE <= regs.rsi < NETWORK_END)
 
 
-def close_replay(regs):
-    return regs.orig_rax == 3 and regs.rax == 3
-
-
 SCENARIOS = {
     "clone3": ("S-replay-signal-clone3", 435, clone3_replay, False, False,
                (b"GINUX_FIXTURE: replay-signal-clone3=1\n",
@@ -86,16 +80,11 @@ SCENARIOS = {
     "sendmmsg-partial": ("O-replay-signal-sendmmsg-partial", 46, sendmsg_replay, True, True,
                          (b"GINUX_FIXTURE: replay-signal-ready=1\n",
                           b"GINUX_FIXTURE: replay-signal-sendmmsg-partial=1\n")),
-    "rights": ("J-inbound-rights-signal", 3, close_replay, True, True,
-               (b"GINUX_FIXTURE: replay-signal-ready=1\n",
-                b"GINUX_FIXTURE: inbound-rights-signal-recvmsg=-1\n",
-                b"GINUX_FIXTURE: inbound-rights-signal-closed=1\n")),
 }
 STAGES = ("control", "into-call", "during-call")
 DEFAULT_CASES = ([f"{scenario}:{stage}" for scenario in ("clone3", "send") for stage in STAGES]
                  + ["send-eintr:during-call", "send-restart:during-call",
-                    "sendmmsg-partial:during-call",
-                    "rights:cleanup"])
+                    "sendmmsg-partial:during-call"])
 
 
 class Regs(ctypes.Structure):
@@ -139,39 +128,9 @@ def run(binary, fixture, scenario, stage):
         shutil.copy2(fixture, root / "usr/bin/bash")
         (root / "usr/bin/bash").chmod(0o755)
         (root / "scenario").write_text(name)
-        rights_server = None
-        rights_server_pid = None
-        rights_fds = []
-        if scenario in ("rights", "sendmmsg-partial"):
+        if scenario == "sendmmsg-partial":
             (root / "tmp").mkdir()
             (root / "tmp").chmod(0o777)
-        if scenario == "rights":
-            regular = work / "regular"
-            regular.write_bytes(b"regular")
-            rights_path = root / "tmp/inbound-rights.sock"
-            rights_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            rights_server.bind(str(rights_path))
-            rights_path.chmod(0o777)
-            rights_server.listen(1)
-            rights_server.settimeout(10)
-            rights_fds = [os.open(regular, os.O_RDONLY), os.open("/dev/null", os.O_RDONLY)]
-
-            rights_server_pid = os.fork()
-            if rights_server_pid == 0:
-                try:
-                    connection, _ = rights_server.accept()
-                    with connection:
-                        connection.settimeout(10)
-                        if connection.recv(1) != b"1":
-                            raise RuntimeError("recvmsg rights handshake failed")
-                        connection.sendmsg(
-                            [b"x"],
-                            [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                              array.array("i", rights_fds))])
-                    os._exit(0)
-                except BaseException:
-                    os._exit(1)
-            rights_server.close()
         config = work / "instance.toml"
         config.write_text(template + FILESYSTEM)
         read_fd, write_fd = os.pipe()
@@ -236,8 +195,7 @@ def run(binary, fixture, scenario, stage):
                             if is_replay(peek_regs(pid, regs.r10)) and (not needs_ready or ready):
                                 caller = regs.rsi
                                 staged += 1
-                        elif (stage in ("into-call", "cleanup")
-                                and regs.orig_rax == 101 and regs.rdi == 7
+                        elif (stage == "into-call" and regs.orig_rax == 101 and regs.rdi == 7
                                 and regs.rsi == caller and staged == signal_replay and not interrupted):
                             # PTRACE_CONT from the map stage's exit stop: the
                             # caller is rewound to the staged call.
@@ -275,13 +233,6 @@ def run(binary, fixture, scenario, stage):
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
             os.close(read_fd)
-
-        if rights_server_pid is not None:
-            _, rights_status = os.waitpid(rights_server_pid, 0)
-            for descriptor in rights_fds:
-                os.close(descriptor)
-            if not os.WIFEXITED(rights_status) or os.WEXITSTATUS(rights_status) != 0:
-                raise RuntimeError("inbound SCM_RIGHTS sender failed")
 
         handled = 0 if stage == "control" else 1
         wanted = expected + (f"GINUX_FIXTURE: replay-signal-handled={handled}\n".encode(),
