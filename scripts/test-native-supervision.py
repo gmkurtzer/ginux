@@ -944,6 +944,21 @@ port_forwards = ["udp/lo/18083/18081"]'''))
         sentinel.write_bytes(b"preserve")
         (root / "sys/fs/cgroup").mkdir(parents=True, exist_ok=True)
         (root / "sys/fs/cgroup/escape").symlink_to(cgroup_outside)
+        # A thread is a task of its process: getpid names the process from
+        # every thread, the process's own pid still names the caller, and
+        # setpgid and setsid act for the whole process.
+        code, out = run("&-thread-identity", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a thread acts for its process", code == 0 and fixture == [
+            "GINUX_FIXTURE: thread-getpid-equals-main=1",
+            "GINUX_FIXTURE: thread-gettid-differs=1", "GINUX_FIXTURE: thread-getpriority=20",
+            "GINUX_FIXTURE: thread-prlimit=0", "GINUX_FIXTURE: thread-readlink-fd=1",
+            "GINUX_FIXTURE: thread-setpgid-child=0",
+            "GINUX_FIXTURE: thread-setpgid-child-group=1", "GINUX_FIXTURE: thread-setsid=1",
+            "GINUX_FIXTURE: thread-session=1", "GINUX_FIXTURE: main-session=1",
+            "GINUX_FIXTURE: setsid-child-exit=1", "GINUX_FIXTURE: setpgid-exited-child=0"]
+              and "GINUX_NATIVE_CHECK: PASS" in out, code, out)
+
         code, out = run("layout-cgroup", configured)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("virtual cgroup mkdir and containment", code == 0 and fixture == [
