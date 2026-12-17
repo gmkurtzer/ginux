@@ -632,7 +632,16 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             # No user xattrs on this filesystem: Ginux must still answer
             # EPERM, which the fixture lines below prove.
             xattrs_kept = lambda: True
-        code, out = run("5-metadata-deny", metadata_config, configured_launch=True)
+        # Standard input for the memfd checks: an unlinked file called
+        # "memfd:x" inside the denied directory.
+        named_memfd = root / "deny/memfd:x"
+        named_memfd.write_bytes(b"keep")
+        with open(named_memfd, "r+b", buffering=0) as stdin_file:
+            named_memfd.unlink()
+            os.utime(root / "deny", (1500000000, 1500000000))
+            code, out = run("5-metadata-deny", metadata_config, stdin=stdin_file,
+                            configured_launch=True)
+            named_memfd_size = os.fstat(stdin_file.fileno()).st_size
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("write-deny covers utimensat, fsetxattr and fremovexattr", code == 0 and fixture == [
             "GINUX_FIXTURE: metadata-futimens-denied=-1",
@@ -658,7 +667,17 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: metadata-cwd-chdir-allowed=0",
             "GINUX_FIXTURE: metadata-cwd-empty-allowed=0",
             "GINUX_FIXTURE: metadata-cwd-chdir-denied=0",
-            "GINUX_FIXTURE: metadata-cwd-empty-denied=-1"]
+            "GINUX_FIXTURE: metadata-cwd-empty-denied=-1",
+            "GINUX_FIXTURE: metadata-memfd-created=1",
+            "GINUX_FIXTURE: metadata-memfd-ftruncate=0",
+            "GINUX_FIXTURE: metadata-memfd-ftruncate-size=100",
+            "GINUX_FIXTURE: metadata-memfd-fallocate=0",
+            "GINUX_FIXTURE: metadata-memfd-fallocate-size=200",
+            "GINUX_FIXTURE: metadata-memfd-futimens-denied=-1",
+            "GINUX_FIXTURE: metadata-memfd-fsetxattr-denied=-1",
+            "GINUX_FIXTURE: metadata-pipe-ftruncate-denied=-1",
+            "GINUX_FIXTURE: metadata-named-memfd-ftruncate-denied=-1"]
+            and named_memfd_size == 4
             and (os.stat(denied_file).st_mode & 0o777) == 0o644
             and (os.stat(allowed_file).st_mode & 0o777) == 0o600
             and os.stat(root / "allowdir").st_mtime == 1000000000
@@ -667,6 +686,41 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             and os.stat(denied_file).st_atime == 1500000000 and xattrs_kept()
             and os.stat(allowed_file).st_mtime == 1000000000
             and os.lstat(root / "via-link").st_mtime == 1000000000, code, out)
+        # An inherited memfd passed in as stdin can also be sized under a
+        # write-deny list.
+        inherited_memfd = os.memfd_create("inherited")
+        try:
+            with os.fdopen(inherited_memfd, "r+b", buffering=0) as stdin_memfd:
+                code, out = run("5m-memfd-stdin", metadata_config, stdin=stdin_memfd,
+                                configured_launch=True)
+                inherited_size = os.fstat(stdin_memfd.fileno()).st_size
+        except BaseException:
+            try:
+                os.close(inherited_memfd)
+            except OSError:
+                pass
+            raise
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("inherited memfd stream can be sized under write-deny", code == 0 and fixture == [
+            "GINUX_FIXTURE: inherited-memfd-ftruncate=0",
+            "GINUX_FIXTURE: inherited-memfd-fallocate=0"]
+            and inherited_size == 234, code, out)
+        # ftruncate judges a descriptor and runs on it as one step: while a
+        # thread keeps replacing descriptor 7 with the denied file's
+        # descriptor and an allowed file's, truncating 7 refuses the denied
+        # file and keeps its bytes, and both outcomes occur.
+        (root / "allowed").write_bytes(b"m")
+        denied_file.write_bytes(b"keep")
+        with open(denied_file, "r+b", buffering=0) as stdin_file:
+            code, out = run(";-resize-race", metadata_config, stdin=stdin_file,
+                            configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("ftruncate on a descriptor swapped by a thread keeps the denied file",
+              code == 0 and fixture == ["GINUX_FIXTURE: resize-race-allowed-seen=1",
+                                        "GINUX_FIXTURE: resize-race-denied-seen=1",
+                                        "GINUX_FIXTURE: resize-race-other=0",
+                                        "GINUX_FIXTURE: resize-race-denied-size=4"]
+              and denied_file.read_bytes() == b"keep", code, out)
         shutil.rmtree(root / "deny")
         shutil.rmtree(root / "allowdir")
         for name in ("allowed", "via-link"):
