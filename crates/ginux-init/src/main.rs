@@ -8284,8 +8284,14 @@ fn supervise_native(
                     .ok()
                     .and_then(|candidate| candidate.destinations().first().copied().flatten())
                     .map(|destination| destination.port);
+                let disconnect = snapshot
+                    .as_ref()
+                    .is_ok_and(native_network::Pending::is_disconnect);
                 if network_protocol.is_none() {
                     error = Some(-EPERM);
+                } else if disconnect {
+                    // Dissolving an association reaches no peer, so no port
+                    // policy applies; the copied address is replayed as is.
                 } else if let Some(port) = port {
                     if !instance.config().network_allows(
                         ingress,

@@ -40,6 +40,9 @@ pub struct Destination {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AddressKind {
     Internet,
+    /// An Internet connect target, which may also be `AF_UNSPEC`: Linux
+    /// treats that as a request to dissolve the socket's association.
+    ConnectTarget,
     UnixPath,
 }
 
@@ -59,6 +62,7 @@ pub struct Pending {
     pub netlink_sequence: u32,
     sockaddr_offset: usize,
     sockaddr_word: u64,
+    disconnect: bool,
 }
 
 pub struct Buffer {
@@ -183,6 +187,7 @@ impl Pending {
             netlink_sequence: 0,
             sockaddr_offset: 0,
             sockaddr_word: 0,
+            disconnect: false,
         }
     }
 
@@ -204,15 +209,30 @@ impl Pending {
             address: BASE + slot as u64 * STRIDE,
             ..Self::empty()
         };
+        let address_kind = if regs.orig_rax == SYS_CONNECT {
+            AddressKind::ConnectTarget
+        } else {
+            AddressKind::Internet
+        };
         let (offset, destination) =
-            snapshot_destination(pid, regs.rsi, regs.rdx, buffer, AddressKind::Internet)?;
-        let destination = destination.ok_or(-EINVAL)?;
+            snapshot_destination(pid, regs.rsi, regs.rdx, buffer, address_kind)?;
+        // Only a connect `AF_UNSPEC` target yields no destination for a
+        // non-null address. It reaches no peer, so it carries no egress.
+        pending.disconnect = destination.is_none() && regs.rsi != 0;
+        if !pending.disconnect {
+            destination.ok_or(-EINVAL)?;
+        }
         pending.message_count = 1;
-        pending.destinations[0] = Some(destination);
+        pending.destinations[0] = destination;
         pending.sockaddr_offset = offset;
         pending.sockaddr_word = buffer.read_u64(offset);
         pending.replay[0] = [regs.rdi, pending.address + offset as u64, regs.rdx, 0, 0, 0];
         Ok(pending)
+    }
+
+    /// Whether this is a `connect(AF_UNSPEC)` that dissolves an association.
+    pub fn is_disconnect(&self) -> bool {
+        self.disconnect
     }
 
     pub fn sockaddr_word(&self) -> u64 {
@@ -874,6 +894,7 @@ fn snapshot_destination(
     }
     let minimum = match address_kind {
         AddressKind::Internet => 4,
+        AddressKind::ConnectTarget => 2,
         AddressKind::UnixPath => 3,
     };
     if length < minimum {
@@ -889,6 +910,9 @@ fn snapshot_destination(
         if family != 1 || buffer.bytes[offset + 2] == 0 {
             return Err(-EPERM);
         }
+        return Ok((offset, None));
+    }
+    if address_kind == AddressKind::ConnectTarget && family == 0 {
         return Ok((offset, None));
     }
     let word = buffer.read_u64(offset);
