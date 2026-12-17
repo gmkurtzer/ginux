@@ -365,6 +365,14 @@ def hold_points(requests, every):
     return points
 
 
+def substitute(text, old, new):
+    """Replace `old` with `new`, failing if the template no longer has `old`:
+    a silent no-op would run every case under the wrong configuration."""
+    if old not in text:
+        sys.exit(f"config/instance-gate5.toml no longer contains {old!r}")
+    return text.replace(old, new)
+
+
 def race(work, dispatch, runs):
     """Run the untraced exit_group race `runs` times; return the failures."""
     root = work / "root"
@@ -376,13 +384,12 @@ def race(work, dispatch, runs):
                                    str(root), "configured"], stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=30)
         except subprocess.TimeoutExpired:
-            failures.append(f"run {run + 1}: hang")
+            failures.append("hang")
             continue
         output = proc.stdout.decode(errors="replace")
         failed = re.search(r"GINUX_INSTANCE: failed reason=([^\n]*)", output)
         if proc.returncode != 0 or "GINUX_FIXTURE: race-status=0\n" not in output:
-            failures.append(f"run {run + 1}: " + (failed.group(1).strip() if failed
-                                                  else f"exit {proc.returncode}"))
+            failures.append(failed.group(1).strip() if failed else f"exit {proc.returncode}")
     return failures
 
 
@@ -417,11 +424,12 @@ def main():
         shutil.copy2(fixture, root / "usr/bin/bash")
         (root / "usr/bin/bash").chmod(0o755)
         (root / "kill-at-stop-target").write_text("target\n")
-        base = template.replace('init = "/bin/bash"', 'init = "/usr/bin/bash"')
+        base = substitute(template, 'init = "/bin/bash"', 'init = "/usr/bin/bash"')
         for dispatch in DISPATCHES:
             for network in ("none", "shared"):
-                text = base.replace('control = "paranoid"', f'control = "{dispatch}"')
-                text = text.replace('[network]\nbackend = "none"', f'[network]\nbackend = "{network}"')
+                text = substitute(base, 'control = "paranoid"', f'control = "{dispatch}"')
+                text = substitute(text, '[network]\nbackend = "none"',
+                                  f'[network]\nbackend = "{network}"')
                 (work / f"{dispatch}-{network}.toml").write_text(text + """
 [contract.filesystem]
 read = ["/"]
@@ -437,7 +445,7 @@ sys_read = ["/"]
                 if lost:
                     failures.append(f"race/{dispatch}: {len(lost)} of {arguments.race} terminated")
                     print(f"FAIL race/{dispatch}: {len(lost)} of {arguments.race} instances "
-                          f"ended with their thread group's exit_group: {sorted(set(lost))[:5]}")
+                          f"ended with their thread group's exit_group: {sorted(set(lost))}")
                 else:
                     print(f"PASS race/{dispatch}: {arguments.race} instances survived their "
                           f"thread group's exit_group")
@@ -453,7 +461,10 @@ sys_read = ["/"]
                     requests = profile["requests"]
                     points = hold_points(requests, arguments.every)
                     if not points:
-                        print(f"SKIP {case.name}: Ginux made no request on the caller")
+                        # Every lane's call is mediated, so no request means the
+                        # profile no longer sees Ginux's requests: fail, not pass.
+                        failures.append(f"{case.name} profile: no request on the caller")
+                        print(f"FAIL {case.name}: Ginux made no request on the caller")
                         continue
                     for hold in points:
                         total += 1
