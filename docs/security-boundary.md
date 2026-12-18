@@ -84,6 +84,15 @@ When it confirms the task was killed out of the stop, the supervisor drops the
 stop and waits for the death report, so the death ends only that task; a
 failed request on a task still in its stop fails the instance closed.
 
+An `execve` by a thread other than its process's leader also kills every
+other thread, the leader included, and Linux then gives the leader's pid to
+the calling thread, which waits in its exec event stop. A request Ginux makes
+for a stop of the old leader fails the same way and is handled the same way,
+because Linux 5.13 and later refuse every ptrace request on a thread whose pid
+changed until the tracer has waited for its exec event. On Linux 5.9 to 5.12
+such a request reaches the new program instead, so workloads whose threads
+call `execve` need Linux 5.13 or later.
+
 Unprivileged code inside an instance can still terminate the instance, in both
 paranoid and the default selective dispatch, through the cases that keep
 failing closed while replay snapshots are created per call:
