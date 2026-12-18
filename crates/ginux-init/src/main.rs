@@ -9083,6 +9083,11 @@ fn supervise_native(
         };
         let path_policy_denied = mode == 3
             && !bootstrap_phase
+            && !instance
+                .config()
+                .filesystem_write_deny
+                .as_slice()
+                .is_empty()
             && match syscall {
                 2 if registers.rsi & 3 != 0
                     || registers.rsi & (O_CREATE_HOST | O_TRUNC_HOST) as u64 != 0 =>
@@ -9140,18 +9145,10 @@ fn supervise_native(
                 91 => {
                     // The console has no instance path; any other descriptor,
                     // standard streams included, is judged by its file.
-                    if native_fd_contains(
+                    !native_fd_contains(
                         &descriptor_tables[task.descriptor_table].console_fds,
                         registers.rdi as u32 as usize,
-                    ) {
-                        false
-                    } else {
-                        let mut target = [0u8; NATIVE_PATH_MAX];
-                        native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
-                            .is_none_or(|length| {
-                                instance.config().filesystem_write_denied(&target[..length])
-                            })
-                    }
+                    ) && native_fd_write_denied(instance.config(), host_pid, registers.rdi)
                 }
                 257 if registers.rdx & 3 != 0
                     || registers.rdx & (O_CREATE_HOST | O_TRUNC_HOST) as u64 != 0 =>
@@ -9308,7 +9305,7 @@ fn supervise_native(
                 91 => native_setid_fd_denied(
                     instance.config(),
                     host_pid,
-                    registers.rdi as usize,
+                    registers.rdi as u32 as usize,
                     registers.rsi,
                 ),
                 268 | 452 => native_setid_path_denied(
@@ -13324,7 +13321,7 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
             }
             73 => registers.rdi < INSTANCE_NULL_FD as u64 && registers.rsi & !15 == 0,
             74 | 75 => registers.rdi < INSTANCE_NULL_FD as u64,
-            77 => registers.rdi < INSTANCE_NULL_FD as u64,
+            77 | 91 => registers.rdi < INSTANCE_NULL_FD as u64,
             98 => {
                 (registers.rdi <= 1 || registers.rdi == u64::from(u32::MAX)) && registers.rsi != 0
             }
@@ -13376,7 +13373,6 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
             | 87
             | 88
             | 90
-            | 91
             | 95
             | 112
             | 125

@@ -675,7 +675,9 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: metadata-memfd-fallocate-size=200",
             "GINUX_FIXTURE: metadata-memfd-futimens-denied=-1",
             "GINUX_FIXTURE: metadata-memfd-fsetxattr-denied=-1",
+            "GINUX_FIXTURE: metadata-memfd-fchmod-denied=-1",
             "GINUX_FIXTURE: metadata-pipe-ftruncate-denied=-1",
+            "GINUX_FIXTURE: metadata-pipe-fchmod-denied=-1",
             "GINUX_FIXTURE: metadata-named-memfd-ftruncate-denied=-1"]
             and named_memfd_size == 4
             and (os.stat(denied_file).st_mode & 0o777) == 0o644
@@ -705,6 +707,15 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             "GINUX_FIXTURE: inherited-memfd-ftruncate=0",
             "GINUX_FIXTURE: inherited-memfd-fallocate=0"]
             and inherited_size == 234, code, out)
+        # Without a filesystem write-deny list, fchmod on a memfd or pipe
+        # reaches the kernel instead of returning EPERM.
+        code, out = run("5f-fchmod-empty-deny", configured)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("fchmod on memfd and pipe works without write-deny", code == 0 and fixture == [
+            "GINUX_FIXTURE: fchmod-empty-deny-memfd=0",
+            "GINUX_FIXTURE: fchmod-empty-deny-pipe=0",
+            "GINUX_FIXTURE: fchmod-empty-deny-memfd-setid=-1",
+            "GINUX_FIXTURE: fchmod-empty-deny-null-fd=-1"], code, out)
         # ftruncate judges a descriptor and runs on it as one step: while a
         # thread keeps replacing descriptor 7 with the denied file's
         # descriptor and an allowed file's, truncating 7 refuses the denied
