@@ -43,20 +43,20 @@ use crate::process_hooks::{
     SYS_PIPE2, SYS_READ, SYS_RSEQ, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS,
 };
 use crate::supervisor::{
-    descriptor_object_id, exit_process, install_trace_filter, line, managed_host_identity, ptrace,
-    read_tracee_word, standard_stream_refusal, stopped, syscall0, syscall1, syscall2, syscall3,
-    syscall4, syscall5, syscall6, virtual_sysinfo, wait, write_all, write_i64, write_u64, UserRegs,
-    AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EBADF, ECHILD, EINVAL, EMFILE, ENOSYS,
-    EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS, PTRACE_CONT, PTRACE_EVENT_EXEC,
-    PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG, PTRACE_GETREGS, PTRACE_KILL,
-    PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK, PTRACE_O_TRACESECCOMP,
-    PTRACE_O_TRACESYSGOOD, PTRACE_PEEKTEXT, PTRACE_POKETEXT, PTRACE_SETOPTIONS, PTRACE_SETREGS,
-    PTRACE_SYSCALL, PTRACE_SYSEMU, PTRACE_TRACEME, SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGSTOP,
-    SIGTERM, SIGTSTP, SIG_BLOCK, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETTIME, SYS_CLOSE_HOST,
-    SYS_EXECVE, SYS_EXIT_HOST, SYS_FORK, SYS_FSTAT, SYS_FSYNC, SYS_KILL, SYS_OPENAT_HOST,
-    SYS_PAUSE, SYS_PIDFD_GETFD, SYS_PIDFD_OPEN, SYS_PRCTL, SYS_PREAD64, SYS_PTRACE, SYS_PWRITE64,
-    SYS_READ_HOST, SYS_RT_SIGPROCMASK, SYS_SETGID, SYS_SETGROUPS, SYS_SETUID, SYS_SIGNALFD4,
-    SYS_WAIT4, SYS_WRITE_HOST, VIRTUAL_PID,
+    descriptor_object_id, drop_capabilities, exit_process, host_root_is_real, install_trace_filter,
+    line, managed_host_identity, ptrace, read_tracee_word, standard_stream_refusal, stopped,
+    syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, virtual_sysinfo, wait,
+    write_all, write_i64, write_u64, UserRegs, AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID,
+    EBADF, ECHILD, EINVAL, EMFILE, ENOSYS, EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS,
+    PTRACE_CONT, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG,
+    PTRACE_GETREGS, PTRACE_KILL, PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK,
+    PTRACE_O_TRACESECCOMP, PTRACE_O_TRACESYSGOOD, PTRACE_PEEKTEXT, PTRACE_POKETEXT,
+    PTRACE_SETOPTIONS, PTRACE_SETREGS, PTRACE_SYSCALL, PTRACE_SYSEMU, PTRACE_TRACEME, SIGCHLD,
+    SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIG_BLOCK, SYS_CHDIR, SYS_CHROOT,
+    SYS_CLOCK_GETTIME, SYS_CLOSE_HOST, SYS_EXECVE, SYS_EXIT_HOST, SYS_FORK, SYS_FSTAT, SYS_FSYNC,
+    SYS_KILL, SYS_OPENAT_HOST, SYS_PAUSE, SYS_PIDFD_GETFD, SYS_PIDFD_OPEN, SYS_PRCTL, SYS_PREAD64,
+    SYS_PTRACE, SYS_PWRITE64, SYS_READ_HOST, SYS_RT_SIGPROCMASK, SYS_SETGID, SYS_SETGROUPS,
+    SYS_SETUID, SYS_SIGNALFD4, SYS_WAIT4, SYS_WRITE_HOST, VIRTUAL_PID,
 };
 use crate::supervisor::{fault_errno, write_tracee_bytes as write_tracee_bytes_result, EFAULT};
 use ginux_devices::{
@@ -3166,6 +3166,9 @@ fn native_main(
     mode: usize,
     hook_index: Option<usize>,
 ) -> ! {
+    // `host_root_is_real` caches its answer; read it here, where `/proc` is
+    // still reachable. The tracee asks again after `chroot`, where it is not.
+    let _ = host_root_is_real();
     let config = load_config(config_path);
     let contract = config
         .effective_contract()
@@ -3313,6 +3316,10 @@ fn native_tracee(
         if unsafe { syscall1(SYS_SETUID, host_identity.uid) } < 0 {
             native_tracee_setup_fail(125);
         }
+    }
+    // After chroot, which needs CAP_SYS_CHROOT, and after any uid change.
+    if !drop_capabilities() {
+        native_tracee_setup_fail(129);
     }
     if unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
         native_tracee_setup_fail(126);
@@ -13113,6 +13120,11 @@ fn reduce_native_supervisor_authority(
             pid,
             b"native supervisor identity reduction failed",
         );
+    }
+    // A namespaced root keeps its uid, and with it the namespaced capability
+    // set the line below promises is gone.
+    if !drop_capabilities() {
+        native_fail(instance, pid, b"native supervisor capability drop failed");
     }
     if unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
         native_fail(instance, pid, b"native supervisor no-new-privileges failed");

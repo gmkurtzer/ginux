@@ -193,11 +193,164 @@ pub fn install_trace_filter(direct_yield: bool) -> isize {
     }
 }
 
+const HOST_ROOT_UNKNOWN: u8 = 0;
+const HOST_ROOT_REAL: u8 = 1;
+const HOST_ROOT_NAMESPACED: u8 = 2;
+static HOST_ROOT: AtomicU8 = AtomicU8::new(HOST_ROOT_UNKNOWN);
+
+/// Whether this process holds host root, as opposed to a root that exists
+/// only inside a user namespace.
+///
+/// The initial user namespace always maps the whole identity space as
+/// `0 0 4294967295`. Any other mapping means `uid 0` is namespaced: it holds
+/// no authority over the host, the host's `nobody` is usually not even mapped,
+/// and there is nothing to drop to. A nested namespace that does map the full
+/// range could only have been created by real root, so treating that as host
+/// root is the safe reading.
+///
+/// Cached, because it is consulted again after `chroot`, where `/proc` is no
+/// longer reachable. An unreadable map answers "host root", so an unknown
+/// environment still drops privilege.
+pub fn host_root_is_real() -> bool {
+    match HOST_ROOT.load(Ordering::Relaxed) {
+        HOST_ROOT_REAL => return true,
+        HOST_ROOT_NAMESPACED => return false,
+        _ => {}
+    }
+    let answer = if initial_user_namespace() {
+        HOST_ROOT_REAL
+    } else {
+        HOST_ROOT_NAMESPACED
+    };
+    HOST_ROOT.store(answer, Ordering::Relaxed);
+    answer == HOST_ROOT_REAL
+}
+
+fn initial_user_namespace() -> bool {
+    const PATH: &[u8] = b"/proc/self/uid_map\0";
+    const AT_FDCWD_HOST: usize = (-100_isize) as usize;
+    let fd = unsafe { syscall4(SYS_OPENAT_HOST, AT_FDCWD_HOST, PATH.as_ptr() as usize, 0, 0) };
+    if fd < 0 {
+        return true;
+    }
+    let mut buffer = [0u8; 128];
+    let read = unsafe {
+        syscall3(
+            SYS_READ_HOST,
+            fd as usize,
+            buffer.as_mut_ptr() as usize,
+            buffer.len(),
+        )
+    };
+    let _ = unsafe { syscall1(SYS_CLOSE_HOST, fd as usize) };
+    if read <= 0 {
+        return true;
+    }
+    let mut fields = [0u64; 3];
+    let mut found = 0usize;
+    let mut index = 0usize;
+    let bytes = &buffer[..read as usize];
+    while index < bytes.len() && found < 3 {
+        if bytes[index] == b'\n' {
+            break;
+        }
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let mut value = 0u64;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            let Some(scaled) = value.checked_mul(10) else {
+                return true;
+            };
+            let Some(next) = scaled.checked_add((bytes[index] - b'0') as u64) else {
+                return true;
+            };
+            value = next;
+            index += 1;
+        }
+        fields[found] = value;
+        found += 1;
+    }
+    found == 3 && fields[0] == 0 && fields[1] == 0 && fields[2] == u32::MAX as u64
+}
+
+/// Shed every capability the task holds.
+///
+/// Dropping to an unprivileged uid clears capabilities as a side effect, so
+/// a host-root launch ends with none. A namespaced root has no uid to drop
+/// to, and would otherwise keep the full namespaced set: `CapEff` of
+/// `000001ffffffffff` against `0000000000000000` for the same workload. The
+/// difference is not theoretical -- `console-getty` asks for `TTYVHangup`,
+/// which needs `CAP_SYS_TTY_CONFIG`; where that harmlessly fails for an
+/// unprivileged instance it succeeds for a namespaced-root one and hangs up
+/// the console out from under `agetty`.
+///
+/// The bounding set goes first, while `CAP_SETPCAP` is still held.
+pub fn drop_capabilities() -> bool {
+    const SYS_CAPSET: usize = 126;
+    const PR_CAPBSET_DROP: usize = 24;
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    // Every index the 64-bit sets can name, not just those this build knows
+    // of: a newer kernel's capabilities are in the bounding set too. Indices
+    // past the kernel's last capability report EINVAL, and any drop without
+    // CAP_SETPCAP reports EPERM; capset below is what makes the end state
+    // authoritative.
+    for capability in 0..64 {
+        let _ = unsafe { syscall5(SYS_PRCTL, PR_CAPBSET_DROP, capability, 0, 0, 0) };
+    }
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [
+        CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+        CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    let cleared = unsafe {
+        syscall2(
+            SYS_CAPSET,
+            &header as *const _ as usize,
+            data.as_ptr() as usize,
+        )
+    };
+    cleared >= 0
+}
+
 /// Select the real host identity for managed code. Virtual credentials are
 /// maintained separately by Ginux and never derive authority from this value.
 pub fn managed_host_identity() -> ManagedHostIdentity {
     let uid = unsafe { syscall0(SYS_GETUID) } as usize;
     let gid = unsafe { syscall0(SYS_GETGID) } as usize;
+    if uid == 0 && !host_root_is_real() {
+        // Root inside a user namespace. It already holds no host authority,
+        // and the identity it would drop to is typically not mapped at all,
+        // so the drop would fail rather than reduce anything.
+        return ManagedHostIdentity {
+            uid,
+            gid,
+            drop_root: false,
+        };
+    }
     if uid == 0 {
         ManagedHostIdentity {
             uid: HOST_NOBODY_UID,
