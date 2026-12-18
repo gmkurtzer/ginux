@@ -4,7 +4,7 @@
 use core::arch::global_asm;
 use core::cell::Cell;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use ginux_contract::{
     Action as ContractAction, AuditBudget, AuditDisposition, EffectiveContract, EffectiveRule,
 };
@@ -5662,7 +5662,23 @@ struct BrokerPidMap {
     entries: [AtomicU64; 128],
     process_groups: [AtomicU32; 128],
     suspend_requests: [AtomicU32; 128],
+    // One device open in flight, handed to whichever process owns the
+    // seccomp listener. Under selective control the supervisor owns it and
+    // never touches these; under paranoid the yield broker owns it, and the
+    // supervisor publishes what it has already admitted and waits here for
+    // the descriptor the broker installed.
+    device_state: AtomicU32,
+    device_pid: AtomicU32,
+    device_nonce: AtomicU64,
+    device_result: AtomicI64,
 }
+
+/// No device open is in flight.
+const DEVICE_HANDOFF_IDLE: u32 = 0;
+/// The supervisor has published one and is waiting for the broker.
+const DEVICE_HANDOFF_REQUESTED: u32 = 1;
+/// The broker has answered and the result is readable.
+const DEVICE_HANDOFF_ANSWERED: u32 = 2;
 
 impl BrokerPidMap {
     fn new() -> Self {
@@ -5672,7 +5688,59 @@ impl BrokerPidMap {
             entries: [const { AtomicU64::new(0) }; 128],
             process_groups: [const { AtomicU32::new(0) }; 128],
             suspend_requests: [const { AtomicU32::new(0) }; 128],
+            device_state: AtomicU32::new(DEVICE_HANDOFF_IDLE),
+            device_pid: AtomicU32::new(0),
+            device_nonce: AtomicU64::new(0),
+            device_result: AtomicI64::new(0),
         }
+    }
+
+    /// Publish a device open the supervisor has already admitted, for the
+    /// process that owns the listener to serve.
+    fn request_device(&self, host_pid: u32, nonce: u64) {
+        self.device_result.store(0, Ordering::Relaxed);
+        self.device_pid.store(host_pid, Ordering::Relaxed);
+        self.device_nonce.store(nonce, Ordering::Relaxed);
+        self.device_state
+            .store(DEVICE_HANDOFF_REQUESTED, Ordering::Release);
+    }
+
+    /// What the supervisor published, for the broker to check the
+    /// notification against. A notification that matches nothing is refused.
+    fn device_request(&self) -> Option<(u32, u64)> {
+        if self.device_state.load(Ordering::Acquire) != DEVICE_HANDOFF_REQUESTED {
+            return None;
+        }
+        Some((
+            self.device_pid.load(Ordering::Relaxed),
+            self.device_nonce.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn answer_device(&self, result: i64) {
+        self.device_result.store(result, Ordering::Relaxed);
+        self.device_state
+            .store(DEVICE_HANDOFF_ANSWERED, Ordering::Release);
+    }
+
+    /// Wait for the broker's answer, bounded so a broker that dies mid-serve
+    /// stops the instance rather than hanging the supervisor on it. The
+    /// tracee is blocked in its notification throughout, so nothing of the
+    /// instance runs while this spins.
+    fn await_device(&self) -> Option<i64> {
+        const ATTEMPTS: u32 = 2_000_000;
+        for _ in 0..ATTEMPTS {
+            if self.device_state.load(Ordering::Acquire) == DEVICE_HANDOFF_ANSWERED {
+                let result = self.device_result.load(Ordering::Relaxed);
+                self.device_nonce.store(0, Ordering::Relaxed);
+                self.device_state
+                    .store(DEVICE_HANDOFF_IDLE, Ordering::Release);
+                return Some(result);
+            }
+            const SYS_SCHED_YIELD_HOST: usize = 24;
+            let _ = unsafe { syscall0(SYS_SCHED_YIELD_HOST) };
+        }
+        None
     }
 
     fn lock_audit(&self) {
@@ -6235,6 +6303,22 @@ fn native_serve_device(listener: usize, host_pid: usize, nonce: u64) -> Result<i
     {
         return Err("native device notification receive failed");
     }
+    native_serve_device_notification(listener, &notification, host_pid, nonce)
+}
+
+/// Serve one device notification that has already been received.
+///
+/// Receiving is separate because only one process may hold a seccomp
+/// listener -- a second `SECCOMP_FILTER_FLAG_NEW_LISTENER` is refused with
+/// `EBUSY`. Under selective control the supervisor receives and serves;
+/// under paranoid the yield broker owns the listener, receives, and calls
+/// this with what the supervisor published.
+fn native_serve_device_notification(
+    listener: usize,
+    notification: &SeccompNotification,
+    host_pid: usize,
+    nonce: u64,
+) -> Result<i64, &'static str> {
     let expected = crate::supervisor::SYS_GINUX_DEVICE_TRAMPOLINE as i32;
     if notification.pid as usize != host_pid
         || notification.data.nr != expected
@@ -6396,6 +6480,29 @@ fn native_yield_broker(
         }
         if received < 0 {
             exit_process(0);
+        }
+        // A device open the supervisor has admitted and redirected here.
+        // The broker owns the listener under paranoid control, so it is the
+        // only process that can answer it; the nonce it checks is the one
+        // the supervisor generated, so a task that invokes the trampoline
+        // itself is still refused.
+        if notification.data.nr == crate::supervisor::SYS_GINUX_DEVICE_TRAMPOLINE as i32 {
+            let (pid, nonce) = pid_map.device_request().unwrap_or((0, 0));
+            let matched = pid == notification.pid && nonce != 0;
+            let served = native_serve_device_notification(
+                listener,
+                &notification,
+                if matched {
+                    pid as usize
+                } else {
+                    notification.pid as usize
+                },
+                // Without a matching request the nonce cannot match either,
+                // and the call refuses the notification for us.
+                if matched { nonce } else { 0 },
+            );
+            pid_map.answer_device(served.unwrap_or(-EPERM));
+            continue;
         }
         if notification.data.nr != 24 {
             exit_process(130);
@@ -9122,7 +9229,10 @@ fn supervise_native(
             }
         }
 
-        let virtual_device = if seccomp_entry && mode == 3 && device_listener >= 0 {
+        // The tree needs whoever owns the listener to be able to answer: the
+        // supervisor when it kept it, the yield broker when it did not.
+        let device_serving = device_listener >= 0 || yield_broker_pid != 0;
+        let virtual_device = if seccomp_entry && mode == 3 && device_serving {
             native_virtual_device(instance.config(), host_pid, registers.orig_rax, &registers)
         } else {
             None
@@ -9224,6 +9334,10 @@ fn supervise_native(
             let device_read = wants_read;
             let device_write = wants_write;
             device_nonce = device_nonce.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            // Published before the tracee is resumed, so whichever process
+            // owns the listener can check the notification the moment it
+            // arrives.
+            pid_map.request_device(host_pid as u32, device_nonce);
             // The trampoline needs the argument registers, and the syscall
             // ABI returns them to the caller unchanged -- only rax, rcx and
             // r11 are clobbered. The caller's are kept here and put back at
@@ -9246,7 +9360,17 @@ fn supervise_native(
                 continue;
             }
             let mut device_object = usize::MAX;
-            match native_serve_device(device_listener as usize, host_pid, device_nonce) {
+            // With a listener of its own the supervisor serves the open;
+            // without one the broker has it, and the answer comes back
+            // through the shared map.
+            let served = if device_listener >= 0 {
+                native_serve_device(device_listener as usize, host_pid, device_nonce)
+            } else {
+                pid_map
+                    .await_device()
+                    .ok_or("native device broker handoff timed out")
+            };
+            match served {
                 Ok(result) => {
                     // A terminal descriptor carries authority the plain
                     // device nodes do not: writes to it are console output,
