@@ -899,6 +899,42 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                                       "GINUX_FIXTURE: writev-console=2"]
                   and (work / "console-output").read_bytes().startswith(b"K\nK\nK\n"), code, out)
 
+        # The device tree. It is served only under the systemd dispatch mode
+        # and selective control, so this check runs its own recipe with the
+        # fixture as /sbin/init rather than the shared one.
+        (root / "sbin").mkdir(exist_ok=True)
+        shutil.copyfile(fixture, root / "sbin/init")
+        (root / "sbin/init").chmod(0o755)
+        device_config = work / "device.toml"
+        device_config.write_text(
+            configured.read_text()
+            .replace('init = "/usr/bin/bash"', 'init = "/sbin/init"')
+            .replace('control = "paranoid"', 'control = "selective"')
+            + """
+[contract.devices]
+default = "deny"
+read = ["/dev/console", "/dev/null", "/dev/zero"]
+write = ["/dev/console", "/dev/null", "/dev/zero"]
+create = []
+"""
+        )
+        code, out = run("9-device-tree", device_config, configured_launch=True)
+        fixture_lines = [line for line in out.splitlines()
+                         if line.startswith("GINUX_FIXTURE: ")]
+        check("the device tree serves its nodes and refuses the rest", code == 0
+              and fixture_lines == [
+                  # served by Ginux, not by a node in the image
+                  "GINUX_FIXTURE: device-open-read=1",
+                  # the open asked for read, so the write is EBADF as on Linux
+                  "GINUX_FIXTURE: device-write-on-read-only=-9",
+                  "GINUX_FIXTURE: device-read-zero=1",
+                  # not a terminal, which is what isatty() reads
+                  "GINUX_FIXTURE: device-ioctl-not-terminal=-25",
+                  "GINUX_FIXTURE: device-console-chr=1",
+                  # a node the contract does not name is not in the tree
+                  "GINUX_FIXTURE: device-absent=-2"], code, out)
+        (root / "sbin/init").unlink()
+
         # fstat of a standard stream, and readlink of /proc/self/fd/0-2, are
         # the virtual console's only for a descriptor tracked as the console
         # (the console stdin). stdout is a pipe here, and in a child a pipe dup2'd over stdin is a FIFO and

@@ -2329,6 +2329,35 @@ long native_fixture_main(const word *stack)
         replay_signal_blocking_send(1);
         return 0;
     }
+    case '9': {
+        /* The device tree: nodes the contract admits are served by Ginux and
+         * carry the access the open asked for, a node it does not admit is
+         * absent, and a node that is not a terminal answers ENOTTY. */
+        word stat[18];
+        long ro = call3(2, (word)"/dev/null", 0 /* O_RDONLY */, 0);
+        print_result("GINUX_FIXTURE: device-open-read=", ro >= 0);
+        /* The open asked for read, so the write is refused; Ginux answers
+         * what Linux answers for the wrong access mode. */
+        print_result("GINUX_FIXTURE: device-write-on-read-only=",
+                     call3(1, ro, (word)"x", 1));
+        long zero = call3(2, (word)"/dev/zero", 0, 0);
+        char bytes[4] = {1, 1, 1, 1};
+        long read_zero = call3(0, zero, (word)bytes, sizeof bytes);
+        print_result("GINUX_FIXTURE: device-read-zero=",
+                     read_zero == 4 && !bytes[0] && !bytes[1] && !bytes[2] && !bytes[3]);
+        /* Not a terminal: isatty() reads this answer. */
+        print_result("GINUX_FIXTURE: device-ioctl-not-terminal=",
+                     call3(16, zero, 0x5401 /* TCGETS */, (word)stat));
+        /* The console is a character device of the tree's own numbering. */
+        print_result("GINUX_FIXTURE: device-console-chr=",
+                     call4(262, (word)-100, (word)"/dev/console", (word)stat, 0) == 0
+                         && ((unsigned)stat[3] & 0170000) == 0020000);
+        /* A node the contract does not name is not in the tree at all. */
+        print_result("GINUX_FIXTURE: device-absent=", call3(2, (word)"/dev/full", 0, 0));
+        call3(3, ro, 0, 0);
+        call3(3, zero, 0, 0);
+        return 0;
+    }
     case '7': {
         /* fstat on a standard stream is the supervisor's virtual console
          * status only while the descriptor is tracked as the console (stdin
