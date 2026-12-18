@@ -91,7 +91,6 @@ global_asm!(
     options(att_syntax)
 );
 
-const SYS_DUP_HOST: usize = 32;
 const SYS_FCNTL_HOST: usize = 72;
 const SYS_SCHED_SETAFFINITY_HOST: usize = 203;
 #[allow(dead_code)]
@@ -233,8 +232,6 @@ fn virtual_device_path(device: &[u8]) -> &[u8] {
 }
 const PROT_READ_WRITE: usize = 1 | 2;
 const MAP_SHARED_ANONYMOUS: usize = 1 | 0x20;
-const INSTANCE_NULL_FD: usize = 240;
-const INSTANCE_CONSOLE_FD: usize = 241;
 const NATIVE_PROC_FD_LIMIT: usize = 512;
 const NATIVE_SOCKET_FD_LIMIT: usize = 64;
 const NATIVE_SOCKET_OBJECT_LIMIT: usize = 128;
@@ -3366,7 +3363,6 @@ fn native_tracee(
     static ENV_PATH: &[u8] = b"PATH=/usr/bin:/bin\0";
     static ENV_HOME: &[u8] = b"HOME=/\0";
     static ENV_LOCALE: &[u8] = b"LC_ALL=C\0";
-    static HOST_DEV_NULL: &[u8] = b"/dev/null\0";
 
     // Inherit nothing beyond the standard streams, at any descriptor number:
     // a descriptor left open to a host directory would anchor paths outside
@@ -3381,27 +3377,6 @@ fn native_tracee(
     } < 0
     {
         native_tracee_setup_fail(127);
-    }
-    let null_fd = unsafe {
-        syscall4(
-            SYS_OPENAT_HOST,
-            AT_FDCWD,
-            HOST_DEV_NULL.as_ptr() as usize,
-            O_RDWR,
-            0,
-        )
-    };
-    if null_fd < 0 {
-        native_tracee_setup_fail(119);
-    }
-    let protected_null = unsafe { syscall3(SYS_FCNTL_HOST, null_fd as usize, 0, INSTANCE_NULL_FD) };
-    let _ = unsafe { syscall1(SYS_CLOSE_HOST, null_fd as usize) };
-    if protected_null != INSTANCE_NULL_FD as isize {
-        native_tracee_setup_fail(119);
-    }
-    let protected_console = unsafe { syscall3(SYS_FCNTL_HOST, 0, 0, INSTANCE_CONSOLE_FD) };
-    if protected_console != INSTANCE_CONSOLE_FD as isize {
-        native_tracee_setup_fail(119);
     }
 
     if unsafe { syscall1(SYS_CHROOT, root_path as usize) } < 0 {
@@ -3525,65 +3500,6 @@ fn copy_c_string(source: &[u8], destination: &mut [u8]) {
     destination[source.len()] = 0;
 }
 
-/// Shed every capability the task holds.
-///
-/// Dropping to an unprivileged uid clears capabilities as a side effect, so
-/// a host-root launch ends with none. A namespaced root has no uid to drop
-/// to, and would otherwise keep the full namespaced set: `CapEff` of
-/// `000001ffffffffff` against `0000000000000000` for the same workload. The
-/// difference is not theoretical -- `console-getty` asks for `TTYVHangup`,
-/// which needs `CAP_SYS_TTY_CONFIG`; where that harmlessly fails for an
-/// unprivileged instance it succeeds for a namespaced-root one and hangs up
-/// the console out from under `agetty`.
-///
-/// The bounding set goes first, while `CAP_SETPCAP` is still held.
-fn native_drop_capabilities() -> bool {
-    const SYS_CAPSET: usize = 126;
-    const PR_CAPBSET_DROP: usize = 24;
-    const CAP_LAST_CAP: usize = 40;
-    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-    #[repr(C)]
-    struct CapHeader {
-        version: u32,
-        pid: i32,
-    }
-    #[repr(C)]
-    struct CapData {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-    for capability in 0..=CAP_LAST_CAP {
-        // A capability already absent reports EINVAL or EPERM; only the
-        // final state matters, which capset below makes authoritative.
-        let _ = unsafe { syscall5(SYS_PRCTL, PR_CAPBSET_DROP, capability, 0, 0, 0) };
-    }
-    let header = CapHeader {
-        version: LINUX_CAPABILITY_VERSION_3,
-        pid: 0,
-    };
-    let data = [
-        CapData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        },
-        CapData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        },
-    ];
-    let cleared = unsafe {
-        syscall2(
-            SYS_CAPSET,
-            &header as *const _ as usize,
-            data.as_ptr() as usize,
-        )
-    };
-    cleared >= 0
-}
-
 fn native_tracee_setup_fail(code: usize) -> ! {
     unsafe { syscall1(SYS_EXIT_HOST, code) };
     loop {
@@ -3624,7 +3540,6 @@ struct NativeSupervisorTask {
     pending_console_cloexec: bool,
     pending_device_arguments: Option<[u64; 3]>,
     // A duplicate onto a protected descriptor runs as F_GETFD of its source.
-    pending_protected_duplicate: bool,
     // Index into the supervisor-owned descriptor table pool. CLONE_FILES
     // tasks use the same entry rather than copied state.
     descriptor_table: usize,
@@ -3656,7 +3571,6 @@ struct NativeSupervisorTask {
     pending_statx: bool,
     close_range_first: i64,
     close_range_last: i64,
-    close_range_split: NativeCloseRangeSplit,
     syscall: u64,
     translated_rdi: u64,
     wait_status: u64,
@@ -4758,10 +4672,7 @@ fn native_tracee_fd_snapshot(
                     .saturating_add(usize::from(*byte - b'0'));
                 digits += 1;
             }
-            if digits > 0
-                && fd < NATIVE_PROC_FD_LIMIT
-                && !matches!(fd, INSTANCE_NULL_FD | INSTANCE_CONSOLE_FD)
-            {
+            if digits > 0 && fd < NATIVE_PROC_FD_LIMIT {
                 native_fd_set(entries, fd);
             }
             offset += record_length;
@@ -6908,19 +6819,17 @@ fn supervise_native(
     let mut peak_managed_tasks = 1usize;
     let mut yield_broker_pid = 0usize;
     let mut root_console_fds = [0u64; NATIVE_PROC_FD_LIMIT / 64];
-    // The protected console aliases inherited stdin. Stdout and stderr keep
-    // their actual inherited file descriptions and become console
-    // descriptors only if the workload duplicates a console onto them.
-    for descriptor in [0, INSTANCE_CONSOLE_FD] {
-        if !native_fd_set(&mut root_console_fds, descriptor) {
-            native_fail(instance, pid, b"native console descriptor table full");
-        }
+    // Inherited stdin is the instance console. Stdout and stderr keep their
+    // actual inherited file descriptions and become console descriptors only
+    // if the workload duplicates a console onto them.
+    if !native_fd_set(&mut root_console_fds, 0) {
+        native_fail(instance, pid, b"native console descriptor table full");
     }
     let mut descriptor_tables = [EMPTY_NATIVE_DESCRIPTOR_TABLE; 128];
     descriptor_tables[0] = NativeDescriptorTable {
         in_use: true,
         generation: 1,
-        console_fd: INSTANCE_CONSOLE_FD as i64,
+        console_fd: 0,
         console_fds: root_console_fds,
         pipe_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
         cloexec: [0; NATIVE_PROC_FD_LIMIT / 64],
@@ -6956,7 +6865,6 @@ fn supervise_native(
         pending_console_duplicate: 0,
         pending_console_cloexec: false,
         pending_device_arguments: None,
-        pending_protected_duplicate: false,
         descriptor_table: 0,
         descriptor_barrier: usize::MAX,
         pipe2_address: 0,
@@ -6982,7 +6890,6 @@ fn supervise_native(
         pending_statx: false,
         close_range_first: -1,
         close_range_last: -1,
-        close_range_split: NativeCloseRangeSplit::IDLE,
         syscall: 0,
         translated_rdi: 0,
         wait_status: 0,
@@ -7145,8 +7052,6 @@ fn supervise_native(
             task.tracing = false;
             // A caller killed inside a two-part close_range or a duplicate's
             // source check leaves no pending state behind.
-            task.close_range_split = NativeCloseRangeSplit::IDLE;
-            task.pending_protected_duplicate = false;
             task.pending_device_arguments = None;
             if task.descriptor_barrier != usize::MAX {
                 let barrier = task.descriptor_barrier;
@@ -7361,7 +7266,6 @@ fn supervise_native(
                 pending_console_duplicate: 0,
                 pending_console_cloexec: false,
                 pending_device_arguments: None,
-                pending_protected_duplicate: false,
                 descriptor_table,
                 descriptor_barrier: usize::MAX,
                 pipe2_address: 0,
@@ -7387,7 +7291,6 @@ fn supervise_native(
                 pending_statx: false,
                 close_range_first: -1,
                 close_range_last: -1,
-                close_range_split: NativeCloseRangeSplit::IDLE,
                 syscall: 0,
                 translated_rdi: 0,
                 wait_status: 0,
@@ -7523,7 +7426,7 @@ fn supervise_native(
                 *pipe &= !cloexec;
             }
             if latest_open && !native_fd_contains(&table.console_fds, table.console_fd as usize) {
-                table.console_fd = INSTANCE_CONSOLE_FD as i64;
+                table.console_fd = 0;
             }
             if task.descriptor_barrier != usize::MAX {
                 if descriptor_tables[old_table].mutation_owner == task.host_pid {
@@ -8030,36 +7933,6 @@ fn supervise_native(
                 tasks[task_index] = Some(task);
                 continue;
             }
-        }
-        if seccomp_entry && task.close_range_split.stage == NativeCloseRangeStage::Upper {
-            // The upper part of a close_range that spans the protected
-            // descriptors (see NativeCloseRangeSplit). The caller's entry
-            // record names its bounds; its exit stop restores the caller's
-            // arguments and signal mask, keeps the upper part's result and
-            // releases the descriptor barrier the caller still holds.
-            const CLOSE_RANGE_CLOEXEC: u64 = 4;
-            if !task.close_range_split.matches_entry(&registers) {
-                native_fail(instance, pid, b"native close range replay mismatch");
-            }
-            let [first, last, flags] = task.close_range_split.upper;
-            if flags & CLOSE_RANGE_CLOEXEC == 0 {
-                task.close_range_first = first as i64;
-                task.close_range_last = last as i64;
-            }
-            task.pending_device_arguments = Some(task.close_range_split.caller);
-            task.close_range_split.stage = NativeCloseRangeStage::Running;
-            task.syscall = ginux_core::SYS_CLOSE_RANGE;
-            task.awaiting_exit = true;
-            tasks[task_index] = Some(task);
-            if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_killed_or_fail(
-                    instance,
-                    pid,
-                    host_pid,
-                    b"native close range replay resume failed",
-                );
-            }
-            continue;
         }
         if !seccomp_entry && !task.awaiting_exit && registers.orig_rax == u64::MAX {
             tasks[task_index] = Some(task);
@@ -8596,44 +8469,6 @@ fn supervise_native(
             // The close_range bookkeeping below follows the bounds and flags
             // the kernel ran with, which the restore replaces.
             let (ran_first, ran_last, ran_flags) = (registers.rdi, registers.rsi, registers.rdx);
-            // The lower part of a close_range that spans the protected
-            // descriptors returned. After 0 the upper part runs next, and
-            // its exit stop ends the call and writes the exit record. An
-            // error ends the call here.
-            let close_range_upper = task.close_range_split.stage == NativeCloseRangeStage::Lower
-                && registers.rax as i64 == 0;
-            if task.close_range_split.stage == NativeCloseRangeStage::Lower && !close_range_upper {
-                task.close_range_split = NativeCloseRangeSplit::IDLE;
-            }
-            if task.close_range_split.stage == NativeCloseRangeStage::Running {
-                // The upper part returned. The caller's own signal mask
-                // comes back, and a signal blocked between the parts is
-                // delivered as the call returns.
-                let mask = task.close_range_split.mask;
-                task.close_range_split = NativeCloseRangeSplit::IDLE;
-                if !native_signal_mask_set(host_pid, mask) {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native close range mask restore failed",
-                    );
-                    tasks[task_index] = Some(task);
-                    continue;
-                }
-            }
-            if task.pending_protected_duplicate {
-                // A duplicate onto a protected descriptor ran as F_GETFD of
-                // its source. Linux checks the source first, so a closed one
-                // fails with EBADF; otherwise Ginux refuses with EPERM.
-                task.pending_protected_duplicate = false;
-                task.override_exit = true;
-                task.override_result = if registers.rax as i64 == -EBADF {
-                    -EBADF
-                } else {
-                    -EPERM
-                };
-            }
             if let Some([rdi, rsi, rdx]) = task.pending_device_arguments.take() {
                 // The syscall ABI preserves the arguments, which the copy of
                 // a device open or the bounds of a close_range replaced.
@@ -8684,7 +8519,7 @@ fn supervise_native(
                     rip: registers.rip,
                     ..call
                 });
-            if !close_range_upper {
+            {
                 write_all(b"GINUX_NATIVE_AUDIT: sequence=");
                 write_u64(sequence);
                 write_all(b" instance=");
@@ -9139,12 +8974,9 @@ fn supervise_native(
             }
             // A spanning close_range is one descriptor-table mutation: the
             // caller keeps the barrier of the table it works on from the
-            // lower part's exit until the upper part's, so no CLONE_FILES
-            // sibling's call runs between the parts. A lower part with
-            // CLOSE_RANGE_UNSHARE moves it to the caller's new private table.
-            if task.descriptor_barrier != usize::MAX
-                && !(close_range_upper && task.descriptor_barrier == task.descriptor_table)
-            {
+            // its exit. A close_range with CLOSE_RANGE_UNSHARE moves it to
+            // the caller's new private table.
+            if task.descriptor_barrier != usize::MAX {
                 let barrier = task.descriptor_barrier;
                 if descriptor_tables[barrier].mutation_owner == task.host_pid {
                     descriptor_tables[barrier].mutation_owner = 0;
@@ -9157,10 +8989,6 @@ fn supervise_native(
                 }
                 task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
             }
-            if close_range_upper && task.descriptor_barrier == usize::MAX {
-                descriptor_tables[task.descriptor_table].mutation_owner = task.host_pid;
-                task.descriptor_barrier = task.descriptor_table;
-            }
             task.awaiting_exit = false;
             task.override_exit = false;
             task.translated_rdi = 0;
@@ -9172,32 +9000,6 @@ fn supervise_native(
             task.pending_getsockname = 0;
             task.close_range_first = -1;
             task.close_range_last = -1;
-            if close_range_upper {
-                // Block every signal the kernel lets a tracer block until the
-                // upper part's exit stop, keeping the caller's mask.
-                let mut mask = 0u64;
-                if !native_signal_mask_get_and_block(host_pid, &mut mask) {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native close range mask failed",
-                    );
-                    tasks[task_index] = Some(task);
-                    continue;
-                }
-                task.close_range_split.replay(&mut registers, mask);
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native close range replay failed",
-                    );
-                    tasks[task_index] = Some(task);
-                    continue;
-                }
-            }
             tasks[task_index] = Some(task);
             let signal = if task.clone_call.sigchld { 17 } else { 0 };
             task.clone_call.sigchld = false;
@@ -11551,50 +11353,6 @@ fn supervise_native(
             }
             Action::Mediate
                 if mode == 3
-                    && native_protected_descriptor_result(syscall, &registers).is_some() =>
-            {
-                let result = native_protected_descriptor_result(syscall, &registers).unwrap_or(0);
-                // Linux looks up a duplicate's source before its target, so
-                // a closed source fails with EBADF. The source check runs as
-                // F_GETFD, unless the source is a virtual kernel descriptor,
-                // which has no host descriptor and is open.
-                if matches!(syscall, SYS_DUP2 | SYS_DUP3)
-                    && native_virtual_kernel_fd(
-                        &virtual_kernel_fds,
-                        host_pid,
-                        registers.rdi as u32 as i64,
-                    )
-                    .is_none()
-                {
-                    write_all(
-                        b"mediate surface=protected-descriptor check=source result=pending\n",
-                    );
-                    task.pending_device_arguments =
-                        Some([registers.rdi, registers.rsi, registers.rdx]);
-                    task.pending_protected_duplicate = true;
-                    registers.orig_rax = SYS_FCNTL;
-                    registers.rsi = F_GETFD;
-                } else {
-                    write_all(b"emulate surface=protected-descriptor result=");
-                    write_i64(result);
-                    write_all(b"\n");
-                    registers.orig_rax = u64::MAX;
-                    task.override_exit = true;
-                    task.override_result = result;
-                }
-                task.awaiting_exit = true;
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                {
-                    native_fail(
-                        instance,
-                        pid,
-                        b"native protected descriptor emulation failed",
-                    );
-                }
-            }
-            Action::Mediate
-                if mode == 3
                     && syscall == 3
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
@@ -12388,10 +12146,10 @@ fn supervise_native(
                     .is_ok_and(|view| view.credentials.uid == 0);
                 let allowed = match syscall {
                     92 | 94 => tracee_string_bounded(host_pid, registers.rdi as usize, false),
-                    93 => registers.rdi < INSTANCE_NULL_FD as u64,
+                    93 => registers.rdi < NATIVE_PROC_FD_LIMIT as u64,
                     260 => {
                         let directory = registers.rdi as u32 == (-100i32) as u32
-                            || registers.rdi < INSTANCE_NULL_FD as u64;
+                            || registers.rdi < NATIVE_PROC_FD_LIMIT as u64;
                         let flags = registers.r8;
                         directory
                             && flags & !(0x100 | 0x1000) == 0
@@ -13456,52 +13214,6 @@ fn supervise_native(
                 }
             }
             Action::Mediate
-                if mode == 3
-                    && syscall == 3
-                    && registers.rdi as u32 as usize == INSTANCE_NULL_FD =>
-            {
-                line(b"mediate surface=virtual-device result=protected");
-                registers.orig_rax = u64::MAX;
-                task.awaiting_exit = true;
-                task.override_exit = true;
-                task.override_result = 0;
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native protected device close failed",
-                    );
-                    tasks[task_index] = Some(task);
-                    continue;
-                }
-            }
-            Action::Mediate
-                if mode == 3
-                    && syscall == 3
-                    && registers.rdi as u32 as usize == INSTANCE_CONSOLE_FD =>
-            {
-                line(b"mediate surface=virtual-console result=protected");
-                registers.orig_rax = u64::MAX;
-                task.awaiting_exit = true;
-                task.override_exit = true;
-                task.override_result = 0;
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native protected console close failed",
-                    );
-                    tasks[task_index] = Some(task);
-                    continue;
-                }
-            }
-            Action::Mediate
                 if mode == 3 && syscall == 3 && registers.rdi as i64 == task.mountinfo_fd =>
             {
                 task.mountinfo_fd = -1;
@@ -13535,92 +13247,6 @@ fn supervise_native(
                         host_pid,
                         b"native task pipe close failed",
                     );
-                    tasks[task_index] = Some(task);
-                    continue;
-                }
-            }
-            Action::Mediate
-                if mode == 3
-                    && matches!(syscall, 2 | 257)
-                    && (tracee_string_equals(
-                        host_pid,
-                        if syscall == 2 {
-                            registers.rdi as usize
-                        } else {
-                            registers.rsi as usize
-                        },
-                        b"/dev/null",
-                    ) || tracee_string_equals(
-                        host_pid,
-                        if syscall == 2 {
-                            registers.rdi as usize
-                        } else {
-                            registers.rsi as usize
-                        },
-                        b"/dev/console",
-                    ) || tracee_string_equals(
-                        host_pid,
-                        if syscall == 2 {
-                            registers.rdi as usize
-                        } else {
-                            registers.rsi as usize
-                        },
-                        b"/dev/tty",
-                    )) =>
-            {
-                let path_address = if syscall == 2 {
-                    registers.rdi as usize
-                } else {
-                    registers.rsi as usize
-                };
-                let null_device = tracee_string_equals(host_pid, path_address, b"/dev/null");
-                let source = if null_device {
-                    INSTANCE_NULL_FD
-                } else {
-                    INSTANCE_CONSOLE_FD
-                };
-                let flags = if syscall == 2 {
-                    registers.rsi
-                } else {
-                    registers.rdx
-                };
-                task.pending_console_open = !null_device;
-                task.pending_console_cloexec = flags & O_CLOEXEC != 0;
-                line(b"mediate surface=virtual-device result=pending");
-                task.pending_device_arguments = Some(task.path_call.caller_arguments(&registers));
-                // The open becomes a copy of the instance device descriptor.
-                // Of its flags only close-on-exec belongs to the new
-                // descriptor rather than to the device's shared open file,
-                // so the copy carries it; F_DUPFD from 0 takes the lowest
-                // free number, as dup and open do.
-                if task.pending_console_cloexec {
-                    registers.orig_rax = SYS_FCNTL;
-                    registers.rsi = F_DUPFD_CLOEXEC;
-                    registers.rdx = 0;
-                } else {
-                    registers.orig_rax = SYS_DUP_HOST as u64;
-                }
-                registers.rdi = source as u64;
-                task.awaiting_exit = true;
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                {
-                    native_killed_or_fail(
-                        instance,
-                        pid,
-                        host_pid,
-                        b"native virtual device open failed",
-                    );
-                    tasks[task_index] = Some(task);
-                    continue;
-                }
-            }
-            Action::Mediate if mode == 3 && syscall == 293 => {
-                line(b"mediate surface=task-pipe result=pending");
-                task.pipe2_address = registers.rdi as usize;
-                task.awaiting_exit = true;
-                if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                    native_killed_or_fail(instance, pid, host_pid, b"native pipe2 resume failed");
                     tasks[task_index] = Some(task);
                     continue;
                 }
@@ -13691,60 +13317,31 @@ fn supervise_native(
             Action::Mediate
                 if mode == 3
                     && syscall == ginux_core::SYS_CLOSE_RANGE
-                    && registers.rdi as u32 as usize <= INSTANCE_CONSOLE_FD
                     && registers.rsi as u32 >= registers.rdi as u32
                     // Only CLOSE_RANGE_UNSHARE (2) and CLOSE_RANGE_CLOEXEC (4).
                     && registers.rdx as u32 & !6 == 0 =>
             {
                 const CLOSE_RANGE_CLOEXEC: u64 = 4;
-                // The kernel reads the bounds and flags as 32 bits. Its range
-                // never reaches the protected descriptors: one from below
-                // them stops at 239, one from them starts at 242, and one
-                // within them becomes the empty range at u32::MAX, which the
-                // kernel accepts and which still unshares the table. One
-                // from below them that goes past 241 runs in two parts: this
-                // call stops at 239, and its exit stop runs the rest from 242
-                // (see NativeCloseRangeSplit).
-                let requested_first = registers.rdi as u32 as u64;
-                let requested_last = registers.rsi as u32 as u64;
-                let (first, last) = if requested_first < INSTANCE_NULL_FD as u64 {
-                    (
-                        requested_first,
-                        core::cmp::min(requested_last, INSTANCE_NULL_FD as u64 - 1),
-                    )
-                } else if requested_last > INSTANCE_CONSOLE_FD as u64 {
-                    (INSTANCE_CONSOLE_FD as u64 + 1, requested_last)
-                } else {
-                    (u64::from(u32::MAX), u64::from(u32::MAX))
-                };
-                if requested_first < INSTANCE_NULL_FD as u64
-                    && requested_last > INSTANCE_CONSOLE_FD as u64
-                {
-                    task.close_range_split =
-                        NativeCloseRangeSplit::lower(&registers, requested_last);
-                }
+                // The kernel reads the bounds and flags as 32 bits, and runs
+                // the caller's range unchanged: there is no descriptor of the
+                // runtime's own in the task to step around. Only the part of
+                // the range the descriptor tables track is recorded, since a
+                // number past the bitmap was never followed.
+                let first = registers.rdi as u32 as u64;
+                let last = registers.rsi as u32 as u64;
                 if registers.rdx & CLOSE_RANGE_CLOEXEC == 0 {
                     task.close_range_first = first as i64;
-                    task.close_range_last = last as i64;
+                    task.close_range_last =
+                        core::cmp::min(last, NATIVE_PROC_FD_LIMIT as u64 - 1) as i64;
                 }
                 write_all(b"mediate surface=task-close-range first=");
                 write_u64(first);
                 write_all(b" last=");
                 write_u64(last);
-                if task.close_range_split.stage == NativeCloseRangeStage::Lower {
-                    write_all(b" upper-first=");
-                    write_u64(task.close_range_split.upper[0]);
-                    write_all(b" upper-last=");
-                    write_u64(task.close_range_split.upper[1]);
-                }
                 write_all(b" result=pending\n");
                 task.pending_device_arguments = Some([registers.rdi, registers.rsi, registers.rdx]);
-                registers.rdi = first;
-                registers.rsi = last;
                 task.awaiting_exit = true;
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
-                {
+                if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
                     native_killed_or_fail(
                         instance,
                         pid,
@@ -14329,131 +13926,6 @@ fn virtual_credential_target(current: u32, values: &[u64]) -> Option<u32> {
     Some(target.unwrap_or(current))
 }
 
-/// The result Ginux returns, without running the call, for a call that
-/// would replace or mark close-on-exec the protected null or console
-/// descriptor (close and close_range are handled where they are mediated).
-/// The kernel reads descriptors and commands as 32 bits. As with close,
-/// marking one close-on-exec only seems to succeed. A duplicate onto one
-/// fails with EPERM: the number is a valid descriptor, and Ginux refuses to
-/// replace it because it holds the instance's own null device or console.
-/// Where it is applied, a duplicate from a closed source fails with EBADF
-/// first, as on Linux.
-fn native_protected_descriptor_result(syscall: u64, registers: &UserRegs) -> Option<i64> {
-    const FIONCLEX: u32 = 0x5450;
-    const FIOCLEX: u32 = 0x5451;
-    let protected = |fd: u64| matches!(fd as u32 as usize, INSTANCE_NULL_FD | INSTANCE_CONSOLE_FD);
-    match syscall {
-        // dup2 onto itself changes nothing, and dup3 onto itself or with
-        // unknown flags fails before the kernel checks the number.
-        SYS_DUP2 | SYS_DUP3
-            if protected(registers.rsi)
-                && registers.rdi as u32 != registers.rsi as u32
-                && (syscall == SYS_DUP2 || registers.rdx as u32 as u64 & !O_CLOEXEC == 0) =>
-        {
-            Some(-EPERM)
-        }
-        SYS_FCNTL if protected(registers.rdi) && registers.rsi as u32 as u64 == F_SETFD => Some(0),
-        16 if protected(registers.rdi) && matches!(registers.rsi as u32, FIONCLEX | FIOCLEX) => {
-            Some(0)
-        }
-        _ => None,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NativeCloseRangeStage {
-    Idle,
-    /// The caller's call is running as the lower part.
-    Lower,
-    /// The lower part returned 0, and the upper part is set up at the
-    /// caller's `syscall` instruction but has not entered yet.
-    Upper,
-    /// The upper part entered and its exit stop is pending.
-    Running,
-}
-
-/// A close_range whose range spans the protected null (240) and console
-/// (241) descriptors runs as two calls, the way the clone3 and network
-/// snapshots replay theirs: the caller's call runs as the lower part, ending
-/// at 239, and its exit stop sets up the upper part, from 242 to the caller's
-/// last descriptor, at the caller's `syscall` instruction. The seccomp entry
-/// of that replay is admitted without a new decision, and its exit stop ends
-/// the call. The caller sees one call: the upper part's result, with its own
-/// rdi, rsi and rdx.
-///
-/// - The upper part drops CLOSE_RANGE_UNSHARE: the lower part already gave
-///   the caller a private table, which the upper part works on.
-/// - A lower part that fails ends the call with its error; the upper part
-///   never runs.
-/// - The descriptor bookkeeping follows each part at its own exit stop, so
-///   it always matches what the kernel did, also when the caller is killed
-///   between the parts. Together the two parts cover the requested range
-///   except 240 and 241.
-/// - close_range is not interruptible on Linux, so no handler may run
-///   between the parts. From the lower part's exit stop to the upper part's
-///   every signal but SIGKILL and SIGSTOP is blocked, and the caller's own
-///   mask is kept here. A signal that arrives meanwhile stays pending and is
-///   delivered when the call returns, as on Linux.
-/// - The two parts are one descriptor-table mutation: the caller holds the
-///   table's mutation barrier from its entry to the upper part's exit stop,
-///   so a CLONE_FILES sibling's descriptor call runs before or after the
-///   whole call. A failed lower part releases the barrier as for any other
-///   call. A CLONE_FILES sibling's `execve` is a deferred stop and cannot run
-///   between the two parts; a thread with its OWN descriptor table that execs
-///   kills a non-leader caller, which then releases the barrier in the exit
-///   path.
-#[derive(Clone, Copy)]
-struct NativeCloseRangeSplit {
-    stage: NativeCloseRangeStage,
-    rip: u64,
-    caller: [u64; 3],
-    upper: [u64; 3],
-    mask: u64,
-}
-
-impl NativeCloseRangeSplit {
-    const IDLE: Self = Self {
-        stage: NativeCloseRangeStage::Idle,
-        rip: 0,
-        caller: [0; 3],
-        upper: [0; 3],
-        mask: 0,
-    };
-
-    /// At the caller's seccomp entry, with the caller's registers.
-    fn lower(registers: &UserRegs, last: u64) -> Self {
-        const CLOSE_RANGE_UNSHARE: u64 = 2;
-        Self {
-            stage: NativeCloseRangeStage::Lower,
-            rip: registers.rip,
-            caller: [registers.rdi, registers.rsi, registers.rdx],
-            upper: [
-                INSTANCE_CONSOLE_FD as u64 + 1,
-                last,
-                registers.rdx as u32 as u64 & !CLOSE_RANGE_UNSHARE,
-            ],
-            mask: 0,
-        }
-    }
-
-    /// At the lower part's exit stop, after it returned 0, with the caller's
-    /// signal mask, which is blocked until the upper part's exit stop.
-    fn replay(&mut self, registers: &mut UserRegs, mask: u64) {
-        self.stage = NativeCloseRangeStage::Upper;
-        self.mask = mask;
-        registers.orig_rax = ginux_core::SYS_CLOSE_RANGE;
-        registers.rax = ginux_core::SYS_CLOSE_RANGE;
-        [registers.rdi, registers.rsi, registers.rdx] = self.upper;
-        registers.rip = self.rip - 2;
-    }
-
-    fn matches_entry(&self, registers: &UserRegs) -> bool {
-        registers.rip == self.rip
-            && registers.orig_rax == ginux_core::SYS_CLOSE_RANGE
-            && [registers.rdi, registers.rsi, registers.rdx] == self.upper
-    }
-}
-
 fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> bool {
     if ginux_core::signal_driven_io(syscall, registers.rsi, registers.rdx) {
         return false;
@@ -14465,7 +13937,7 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
             293 => registers.rdi != 0 && registers.rsi & !(0x8_0000 | 0x800) == 0,
             ginux_core::SYS_CLOSE_RANGE => true,
             452 => {
-                registers.rdi < INSTANCE_NULL_FD as u64
+                registers.rdi < NATIVE_PROC_FD_LIMIT as u64
                     && registers.rsi != 0
                     && registers.rdx & !0o7777 == 0
                     && registers.r10 & !0x1000 == 0
@@ -14483,7 +13955,7 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
                 const S_IFMT: u64 = 0o170000;
                 const S_IFIFO: u64 = 0o010000;
                 (registers.rdi as u32 == (-100i32) as u32
-                    || registers.rdi < INSTANCE_NULL_FD as u64)
+                    || registers.rdi < NATIVE_PROC_FD_LIMIT as u64)
                     && registers.rsi != 0
                     && registers.rdx & S_IFMT == S_IFIFO
                     && registers.rdx & !(S_IFMT | 0o7777) == 0
@@ -14496,38 +13968,38 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) -> 
                     && registers.rdx <= 1024 * 1024 * 1024
                     && registers.r10 & !1 == 0
             }
-            73 => registers.rdi < INSTANCE_NULL_FD as u64 && registers.rsi & !15 == 0,
-            74 | 75 => registers.rdi < INSTANCE_NULL_FD as u64,
-            77 | 91 => registers.rdi < INSTANCE_NULL_FD as u64,
+            73 => registers.rdi < NATIVE_PROC_FD_LIMIT as u64 && registers.rsi & !15 == 0,
+            74 | 75 => registers.rdi < NATIVE_PROC_FD_LIMIT as u64,
+            77 | 91 => registers.rdi < NATIVE_PROC_FD_LIMIT as u64,
             98 => {
                 (registers.rdi <= 1 || registers.rdi == u64::from(u32::MAX)) && registers.rsi != 0
             }
             79 => registers.rdi != 0 && registers.rsi <= 4096,
-            81 | 306 => registers.rdi < INSTANCE_NULL_FD as u64,
+            81 | 306 => registers.rdi < NATIVE_PROC_FD_LIMIT as u64,
             280 => {
                 (registers.rdi as u32 == (-100i32) as u32
-                    || registers.rdi < INSTANCE_NULL_FD as u64)
+                    || registers.rdi < NATIVE_PROC_FD_LIMIT as u64)
                     && registers.r10 & !(0x100 | 0x1000) == 0
             }
             285 => {
-                registers.rdi < INSTANCE_NULL_FD as u64
+                registers.rdi < NATIVE_PROC_FD_LIMIT as u64
                     && registers.rsi == 0
                     && registers.r10 <= 1024 * 1024 * 1024
             }
             ginux_core::SYS_LINKAT => {
                 let old_directory = registers.rdi as u32 == (-100i32) as u32
-                    || registers.rdi < INSTANCE_NULL_FD as u64;
+                    || registers.rdi < NATIVE_PROC_FD_LIMIT as u64;
                 let new_directory = registers.rdx as u32 == (-100i32) as u32
-                    || registers.rdx < INSTANCE_NULL_FD as u64;
+                    || registers.rdx < NATIVE_PROC_FD_LIMIT as u64;
                 old_directory && new_directory && registers.r8 & !(0x1000 | 0x400) == 0
             }
             190 => {
-                registers.rdi < INSTANCE_NULL_FD as u64
+                registers.rdi < NATIVE_PROC_FD_LIMIT as u64
                     && registers.r10 <= 64 * 1024
                     && registers.r8 <= 2
             }
-            196 => registers.rdi < INSTANCE_NULL_FD as u64 && registers.rdx <= 64 * 1024,
-            199 => registers.rdi < INSTANCE_NULL_FD as u64,
+            196 => registers.rdi < NATIVE_PROC_FD_LIMIT as u64 && registers.rdx <= 64 * 1024,
+            199 => registers.rdi < NATIVE_PROC_FD_LIMIT as u64,
             1
             | 2
             | 7

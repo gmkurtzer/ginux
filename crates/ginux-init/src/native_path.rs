@@ -169,19 +169,6 @@ impl Pending {
             }
     }
 
-    /// Return the arguments the caller supplied before pathname replay.
-    ///
-    /// Other mediation performed while the snapshotted call is running must
-    /// restore these values, not the private replay addresses.
-    pub fn caller_arguments(&self, regs: &UserRegs) -> [u64; 3] {
-        let args = if self.phase == Phase::Call {
-            self.original
-        } else {
-            arguments(regs)
-        };
-        [args[0], args[1], args[2]]
-    }
-
     /// Install a supervisor-produced path in the private read-only replay
     /// mapping and make the running call consume it. This is used when an
     /// accountable owner translates a virtual path after the caller's input
