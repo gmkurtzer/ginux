@@ -4,9 +4,9 @@
 
 ### Gate 53 complete filesystem mediation
 
-- Gate 53 implements issue #290's complete FS-001 through FS-019 boundary on
-  `hdae/filesystem-mediation-complete`; it remains a human security checkpoint
-  in `gates-todo`.
+- Gate 53 implements issue #290's complete FS-001 through FS-019 boundary and
+  FS-T01 through FS-T09 evidence suites. The human explicitly accepted its
+  complete scope on 2026-12-04, and it is closed in `hdae/gates-done`.
 - Every inventory-owned filesystem path now uses the Gate 31 immutable context,
   typed root/cwd/descriptor authority, generation checks, protected pathname
   replay, and one per-instance namespace commit barrier from policy resolution
@@ -35,23 +35,20 @@
 - Local `sudo make test-native-supervision` is unavailable because the macOS
   host requires an interactive sudo password. Required PR CI supplies this
   privileged Linux run, including the deterministic native filesystem schedule.
-- Exact-head workflow run 45923555245 passes `changes`, `launch-integration`,
-  and `static-and-unit` at `90714388`, including complete privileged native
-  supervision. Gate 53 is technically passed.
+- Exact-head workflow run 45923991195 passes `changes`, `launch-integration`,
+  and `static-and-unit` at final PR head `2d930814`, including complete
+  privileged native supervision. Pull request #349 merged as `02b64862`, and
+  exact-merge workflow run 45927173867 passed.
 - Active skill: `hdae-development`
 - Skill path: `.agents/skills/hdae-development/SKILL.md`
 - Reload after context shift: required
 - Open decisions or limitations: the host kernel remains trusted while the
   commit barrier holds the namespace generation stable; this is not complete
-  VFS compatibility or a hardware boundary. Gate 53 may not merge, close issue
-  #290, or move to `gates-done` before explicit acceptance.
-- Exact next action: commit and push this final evidence-only checkpoint, wait
-  for its exact-head required CI, mark pull request #349 ready, and stop for
-  human security review.
-- Delivery: draft pull request https://github.com/gmkurtzer/ginux/pull/349 is
-  open against `main` from `hdae/filesystem-mediation-complete`, is mergeable,
-  and contains `Closes #290`; it must not be merged before the human accepts
-  this checkpoint.
+  VFS compatibility or a hardware boundary. These are recorded scope limits,
+  not incomplete Gate 53 work.
+- Exact next action: none; Gate 53 is accepted and closed.
+- Delivery: pull request https://github.com/gmkurtzer/ginux/pull/349 merged as
+  `02b64862`, and issue #290 is closed.
 
 ## Prior checkpoint
 
