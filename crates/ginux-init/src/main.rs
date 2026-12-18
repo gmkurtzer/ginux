@@ -10665,6 +10665,38 @@ fn supervise_native(
         }
         write_all(b" action=");
         match decision.action {
+            // A read or a write of a device the object does not admit.
+            //
+            // The tree opens the host device with the caller's own flags, so
+            // the kernel would refuse these itself; refusing them here makes
+            // the decision Ginux's and leaves a record of it, and gives
+            // revocation somewhere to act once an object can lose its
+            // rights while a descriptor is still open. `EBADF` is what Linux
+            // answers for the wrong access mode, so the refusal reads the
+            // same to the caller.
+            Action::Mediate
+                if mode == 3
+                    && device_descriptor.is_some_and(|(_, read, write)| {
+                        (matches!(syscall, 0 | 17 | 19 | 295 | 327) && !read)
+                            || (matches!(syscall, 1 | 18 | 20 | 296 | 328) && !write)
+                    }) =>
+            {
+                let node = device_descriptor.map_or(0, |(node, _, _)| node);
+                write_all(b"deny surface=virtual-device-io path=");
+                write_all(virtual_device_path(VIRTUAL_DEVICES[node].path));
+                write_all(b" result=");
+                write_i64(-EBADF);
+                write_all(b"\n");
+                registers.orig_rax = u64::MAX;
+                task.awaiting_exit = true;
+                task.override_exit = true;
+                task.override_result = -EBADF;
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                {
+                    native_fail(instance, pid, b"native virtual device io refusal failed");
+                }
+            }
             Action::Mediate if syscall == 99 => {
                 let result = write_tracee_bytes_result(
                     host_pid,
