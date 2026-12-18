@@ -3316,7 +3316,6 @@ fn native_main(
     if root_descriptor < 0 {
         instance_fail(&mut instance, b"native root open failed");
     }
-    native_materialize_device_tree(root_descriptor as usize, instance.config());
     let child = unsafe { syscall0(SYS_FORK) };
     if child < 0 {
         instance_fail(&mut instance, b"native tracee fork failed");
@@ -3716,6 +3715,9 @@ struct NativeDescriptorTable {
     // Descriptors pipe2 created, until they are closed, replaced or dropped
     // by exec. Numbers past the bitmap are not followed.
     pipe_fds: [u64; NATIVE_PROC_FD_LIMIT / 64],
+    // Descriptors on `/dev` that have already been given the tree's own
+    // entries, so a second `getdents64` does not repeat them.
+    device_listed_fds: [u64; NATIVE_PROC_FD_LIMIT / 64],
     // Close-on-exec flags are meaningful only for console_fds and pipe_fds
     // entries.
     cloexec: [u64; NATIVE_PROC_FD_LIMIT / 64],
@@ -3731,6 +3733,7 @@ const EMPTY_NATIVE_DESCRIPTOR_TABLE: NativeDescriptorTable = NativeDescriptorTab
     console_fd: -1,
     console_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
     pipe_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
+    device_listed_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
     cloexec: [0; NATIVE_PROC_FD_LIMIT / 64],
     socket_aliases: [EMPTY_SOCKET_ALIAS; NATIVE_SOCKET_FD_LIMIT],
     device_aliases: [EMPTY_DEVICE_ALIAS; NATIVE_DEVICE_FD_LIMIT],
@@ -6002,78 +6005,23 @@ fn native_console_descriptor(
         .is_some_and(|length| &target[..length] == b"/dev/console")
 }
 
-/// Give the instance root the names of the device tree its contract
-/// describes.
-///
-/// The tree answers `open`, `stat` and `access` itself, but the *name*
-/// still has to exist on disk: the calls Ginux does not mediate --
-/// `inotify_add_watch`, reading the directory -- resolve it through the
-/// filesystem. systemd watches `/dev/console` that way before it acquires
-/// a terminal, and without the name no getty starts.
-///
-/// The names are rebuilt from the contract on every start, not written
-/// once when the root is created. A contract that gains or loses a device
-/// is reflected without rebuilding the root, and the names on disk cannot
-/// drift from the nodes the supervisor will actually serve. Only names in
-/// the table are touched; whatever else the image put in `/dev` is left
-/// alone.
-///
-/// A real node is created where the host permits it. `mknod` is refused
-/// even to a user namespace's root, because a device node is a global
-/// resource, so an empty placeholder carries the name instead. Either way
-/// the object here is never read: every call that reaches it is answered
-/// from [`VIRTUAL_DEVICES`].
-fn native_materialize_device_tree(root_descriptor: usize, config: &InstanceConfig) {
-    const SYS_MKNODAT: usize = 259;
-    const S_IFCHR: usize = 0o020_000;
-    let privileged = crate::supervisor::host_root_is_real();
-    for (index, device) in VIRTUAL_DEVICES.iter().enumerate() {
-        // The table stores an absolute path; the root descriptor wants it
-        // relative to itself.
-        let relative = &device.path[1..];
-        let _ = unsafe {
-            syscall3(
-                ginux_core::SYS_UNLINKAT as usize,
-                root_descriptor,
-                relative.as_ptr() as usize,
-                0,
-            )
-        };
-        if !virtual_device_admitted(config, index) {
-            continue;
-        }
-        let permissions = device.permissions as usize;
-        let created = if privileged {
-            unsafe {
-                syscall4(
-                    SYS_MKNODAT,
-                    root_descriptor,
-                    relative.as_ptr() as usize,
-                    S_IFCHR | permissions,
-                    virtual_device_number(device.major, device.minor) as usize,
-                )
-            }
-        } else {
-            let opened = unsafe {
-                syscall4(
-                    SYS_OPENAT_HOST,
-                    root_descriptor,
-                    relative.as_ptr() as usize,
-                    O_CREATE_HOST | O_WRONLY_HOST,
-                    permissions,
-                )
-            };
-            if opened >= 0 {
-                let _ = unsafe { syscall1(SYS_CLOSE_HOST, opened as usize) };
-            }
-            opened
-        };
-        if created < 0 {
-            write_all(b"GINUX_NATIVE_DEVICE: name=");
-            write_all(virtual_device_path(device.path));
-            write_all(b" materialize=failed\n");
-        }
-    }
+/// Whether the instance root already holds this name, in which case the
+/// kernel's own directory entry describes it and the tree adds nothing.
+fn native_device_name_on_disk(root_descriptor: usize, path: &[u8]) -> bool {
+    const SYS_NEWFSTATAT: usize = 262;
+    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+    let relative = &path[1..];
+    let mut stat = [0u8; 144];
+    let described = unsafe {
+        syscall4(
+            SYS_NEWFSTATAT,
+            root_descriptor,
+            relative.as_ptr() as usize,
+            stat.as_mut_ptr() as usize,
+            AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    described >= 0
 }
 
 /// Which node of the tree this instance's contract admits at `index`.
@@ -6832,6 +6780,7 @@ fn supervise_native(
         console_fd: 0,
         console_fds: root_console_fds,
         pipe_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
+        device_listed_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
         cloexec: [0; NATIVE_PROC_FD_LIMIT / 64],
         socket_aliases: [EMPTY_SOCKET_ALIAS; NATIVE_SOCKET_FD_LIMIT],
         device_aliases: [EMPTY_DEVICE_ALIAS; NATIVE_DEVICE_FD_LIMIT],
@@ -8640,6 +8589,7 @@ fn supervise_native(
             };
             if duplicated && registers.rax as i64 >= 0 {
                 native_fd_clear(&mut table.pipe_fds, registers.rax as usize);
+                native_fd_clear(&mut table.device_listed_fds, registers.rax as usize);
             }
             if task.pending_mountinfo_open {
                 if registers.rax as i64 >= 0 {
@@ -8785,6 +8735,71 @@ fn supervise_native(
                 task.pending_stat = 0;
                 task.pending_statx = false;
             }
+            // The tree's own entries, handed to a listing of `/dev` once the
+            // kernel has returned everything the directory actually holds.
+            //
+            // `/dev` is not emptied the way `/proc` and `/sys` are: the image
+            // legitimately ships `fd`, `stdin`, `pts` and the rest, so the
+            // listing is the real one with the tree's nodes added, not a
+            // synthesised one. A node the image already carries is left to
+            // the kernel's entry rather than repeated.
+            if mode == 3
+                && task.syscall == SYS_GETDENTS64_HOST as u64
+                && registers.rax == 0
+                && !native_fd_contains(&table.device_listed_fds, registers.rdi as u32 as usize)
+            {
+                let mut directory = [0u8; NATIVE_PATH_MAX];
+                let lists_dev = native_fd_instance_target(
+                    host_pid,
+                    registers.rdi as u32 as usize,
+                    &mut directory,
+                )
+                .is_some_and(|length| &directory[..length] == b"/dev");
+                if lists_dev {
+                    let mut entries = [0u8; 1024];
+                    let limit = core::cmp::min(registers.rdx as usize, entries.len());
+                    let mut length = 0usize;
+                    for (index, device) in VIRTUAL_DEVICES.iter().enumerate() {
+                        if !virtual_device_admitted(instance.config(), index) {
+                            continue;
+                        }
+                        let name = &virtual_device_path(device.path)[b"/dev/".len()..];
+                        if native_device_name_on_disk(root_descriptor, device.path) {
+                            continue;
+                        }
+                        const DT_CHR: u8 = 2;
+                        if native_virtual_dirent(
+                            &mut entries[..limit],
+                            &mut length,
+                            index as u64,
+                            name,
+                            DT_CHR,
+                        )
+                        .is_none()
+                        {
+                            break;
+                        }
+                    }
+                    if length > 0
+                        && write_tracee_bytes(host_pid, registers.rsi as usize, &entries[..length])
+                    {
+                        if !native_fd_set(
+                            &mut table.device_listed_fds,
+                            registers.rdi as u32 as usize,
+                        ) {
+                            native_fail(instance, pid, b"native device listing table full");
+                        }
+                        registers.rax = length as u64;
+                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        {
+                            native_fail(instance, pid, b"native device listing write failed");
+                        }
+                        write_all(b"emulate surface=virtual-device-listing bytes=");
+                        write_u64(length as u64);
+                        write_all(b"\n");
+                    }
+                }
+            }
             if task.syscall == 41 && registers.rax as i64 >= 0 && task.pending_socket_type != 0 {
                 native_socket_allocate(
                     table,
@@ -8827,6 +8842,7 @@ fn supervise_native(
                 if host_consumed {
                     native_fd_clear(&mut table.console_fds, registers.rdi as u32 as usize);
                     native_fd_clear(&mut table.pipe_fds, registers.rdi as u32 as usize);
+                    native_fd_clear(&mut table.device_listed_fds, registers.rdi as u32 as usize);
                     native_socket_remove_alias(table, &mut socket_objects, registers.rdi);
                     native_device_remove_alias(table, &mut device_objects, registers.rdi);
                 }
@@ -8970,6 +8986,7 @@ fn supervise_native(
                 } else {
                     native_fd_clear_range(&mut table.console_fds, first, last);
                     native_fd_clear_range(&mut table.pipe_fds, first, last);
+                    native_fd_clear_range(&mut table.device_listed_fds, first, last);
                 }
             }
             // A spanning close_range is one descriptor-table mutation: the
@@ -10645,6 +10662,21 @@ fn supervise_native(
         } else {
             None
         };
+        // A watch on a tree node. The name exists because Ginux says so, not
+        // because the filesystem holds it, so the watch is answered here as
+        // the stat of the same name already is. systemd arms one on
+        // /dev/console before it acquires a terminal, and a refusal there
+        // stops any getty from starting.
+        let device_inotify_watch = mode == 3
+            && syscall == 254
+            && VIRTUAL_DEVICES.iter().enumerate().any(|(index, device)| {
+                virtual_device_admitted(instance.config(), index)
+                    && tracee_string_equals(
+                        host_pid,
+                        registers.rsi as usize,
+                        virtual_device_path(device.path),
+                    )
+            });
         let virtual_inotify_watch = if mode == 3 && syscall == 254 {
             tracee_proc_self_fd_number(host_pid, registers.rsi as usize).is_some_and(|fd| {
                 native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64).is_some()
@@ -13281,6 +13313,19 @@ fn supervise_native(
                     );
                     tasks[task_index] = Some(task);
                     continue;
+                }
+            }
+            Action::Mediate if device_inotify_watch => {
+                line(b"emulate surface=virtual-device-watch result=1");
+                task.awaiting_exit = true;
+                task.override_exit = true;
+                task.override_result = 1;
+                if !native_virtual_kernel_override(host_pid, &mut registers, 1) {
+                    native_fail(
+                        instance,
+                        pid,
+                        b"native virtual device watch emulation failed",
+                    );
                 }
             }
             Action::Mediate if virtual_inotify_watch => {
