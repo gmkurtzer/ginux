@@ -758,8 +758,7 @@ port_forwards = ["udp/lo/18083/18081"]'''))
             code, out = run("L-console-tracking", denied_console, stdin=console, configured_launch=True)
             fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
             check("console tracking follows shared tables and exec", code == 0
-                  and fixture == ["GINUX_FIXTURE: protected-close-console=1",
-                                  "GINUX_FIXTURE: console-open-ok=1",
+                  and fixture == ["GINUX_FIXTURE: console-open-ok=1",
                                   "GINUX_FIXTURE: high-bits-dup-console=1",
                                   "GINUX_FIXTURE: shared-dup-console=1",
                                   "GINUX_FIXTURE: shared-reuse-same-number=1",

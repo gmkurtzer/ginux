@@ -9159,9 +9159,15 @@ fn supervise_native(
                 None
             };
             let rule = contract.runtime_rule(device_syscall, semantic);
+            // Admission is the contract's device lists and nothing else. A
+            // contract that denies `device.console.write` denies the writes,
+            // not the open that precedes them -- as on Linux, where opening
+            // a device for writing and being refused the write are separate
+            // events, and as Ginux has always behaved. The operation rule
+            // still names the call in the record below and still decides the
+            // reads and writes themselves.
             let admitted = (!wants_read || instance.config().device_read_allowed(device_path))
-                && (!wants_write || instance.config().device_write_allowed(device_path))
-                && !matches!(rule.map(|rule| rule.action), Some(ContractAction::Deny(_)));
+                && (!wants_write || instance.config().device_write_allowed(device_path));
             sequence += 1;
             write_all(b"GINUX_NATIVE_AUDIT: sequence=");
             write_u64(sequence);
@@ -9218,16 +9224,23 @@ fn supervise_native(
             let device_read = wants_read;
             let device_write = wants_write;
             device_nonce = device_nonce.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            // The trampoline needs the argument registers, and the syscall
+            // ABI returns them to the caller unchanged -- only rax, rcx and
+            // r11 are clobbered. The caller's are kept here and put back at
+            // the exit stop, which is why the resume is PTRACE_SYSCALL and
+            // not a plain continue.
+            task.pending_device_arguments = Some([registers.rdi, registers.rsi, registers.rdx]);
             registers.orig_rax = u64::from(crate::supervisor::SYS_GINUX_DEVICE_TRAMPOLINE);
             registers.rdi = index as u64;
             registers.rsi = flags;
             registers.rdx = device_nonce;
-            task.awaiting_exit = false;
+            task.syscall = device_syscall;
+            task.awaiting_exit = true;
             let device_table = task.descriptor_table;
             let virtual_pid = task.virtual_id.pid as u64;
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
+                || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
             {
                 native_killed_or_fail_device(instance, pid, host_pid);
                 continue;

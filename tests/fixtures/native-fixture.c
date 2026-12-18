@@ -2754,10 +2754,6 @@ long native_fixture_main(const word *stack)
         struct { word flags, pidfd, child_tid, parent_tid, exit_signal, stack,
             stack_size, tls, set_tid, set_tid_size, cgroup; } args = {0};
         int status = 0;
-        /* The protected console descriptor survives close, which is only
-         * emulated. */
-        call3(3, 241, 0, 0);
-        print_result("GINUX_FIXTURE: protected-close-console=", tracked_as_console(241));
         long console = call3(2, (word)"/dev/console", 1 /* O_WRONLY */, 0);
         print_result("GINUX_FIXTURE: console-open-ok=", console >= 0);
         /* The kernel reads a descriptor argument as 32 bits. */

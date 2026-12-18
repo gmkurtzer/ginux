@@ -28,6 +28,12 @@ default = "deny"
 allow = ["*"]
 deny = []
 
+[contract.devices]
+default = "deny"
+read = ["/dev/console", "/dev/tty", "/dev/null"]
+write = ["/dev/console", "/dev/tty", "/dev/null"]
+create = []
+
 [storage]
 assignments = []
 
