@@ -5453,8 +5453,6 @@ fn native_virtual_kernel_link(
         let namespace = path.rsplit(|byte| *byte == b'/').next()?;
         native_buffer_append(output, &mut length, namespace)?;
         native_buffer_append(output, &mut length, b":[1]")?;
-    } else if path.windows(4).any(|part| part == b"/fd/") {
-        native_buffer_append(output, &mut length, b"/dev/console")?;
     } else {
         return None;
     }
@@ -10336,41 +10334,45 @@ fn supervise_native(
             {
                 let path = &virtual_path[..virtual_path_len.unwrap_or(0)];
                 let mut target = [0u8; NATIVE_PATH_MAX];
-                let target_len = native_virtual_proc_fd_number(path, task.virtual_id, &processes)
-                    .and_then(|fd| {
-                        native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64)
-                            .map(|descriptor| {
-                                let count = core::cmp::min(descriptor.path_len, target.len());
-                                target[..count].copy_from_slice(&descriptor.path[..count]);
-                                count
-                            })
-                            .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
-                    })
-                    .or_else(|| {
-                        // A standard stream that is not tracked as the console
-                        // is not /dev/console either.
-                        let not_console =
-                            native_virtual_proc_fd_number(path, task.virtual_id, &processes)
-                                .is_some_and(|fd| {
-                                    fd <= 2
-                                        && !native_fd_contains(
-                                            &descriptor_tables[task.descriptor_table].console_fds,
-                                            fd,
-                                        )
-                                });
-                        if not_console {
-                            let link = b"/memfd:ginux-instance";
-                            target[..link.len()].copy_from_slice(link);
-                            Some(link.len())
-                        } else {
-                            native_virtual_kernel_link(
-                                path,
-                                task.virtual_id,
-                                &processes,
-                                &mut target,
-                            )
-                        }
-                    });
+                // Only a descriptor tracked as the console is named
+                // /dev/console. The descriptor set is what decides that; the
+                // shape of the path cannot, and a descriptor that has no
+                // name of its own is reported as the opaque one rather than
+                // as the console.
+                let proc_fd = native_virtual_proc_fd_number(path, task.virtual_id, &processes);
+                let console_fd = proc_fd.is_some_and(|fd| {
+                    native_fd_contains(&descriptor_tables[task.descriptor_table].console_fds, fd)
+                });
+                let target_len = if console_fd {
+                    let link = b"/dev/console";
+                    target[..link.len()].copy_from_slice(link);
+                    Some(link.len())
+                } else {
+                    proc_fd
+                        .and_then(|fd| {
+                            native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64)
+                                .map(|descriptor| {
+                                    let count = core::cmp::min(descriptor.path_len, target.len());
+                                    target[..count].copy_from_slice(&descriptor.path[..count]);
+                                    count
+                                })
+                                .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
+                        })
+                        .or_else(|| {
+                            if proc_fd.is_some() {
+                                let link = b"/memfd:ginux-instance";
+                                target[..link.len()].copy_from_slice(link);
+                                Some(link.len())
+                            } else {
+                                native_virtual_kernel_link(
+                                    path,
+                                    task.virtual_id,
+                                    &processes,
+                                    &mut target,
+                                )
+                            }
+                        })
+                };
                 let (address, capacity) = if syscall == 89 {
                     (registers.rsi as usize, registers.rdx as usize)
                 } else {
