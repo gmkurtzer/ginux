@@ -2421,7 +2421,7 @@ profile = "security"
 backend = "interpreter"
 [contract]
 version = 1
-catalog = 2
+catalog = 3
 default = "deny"
 allow = []
 deny = []
@@ -2628,7 +2628,7 @@ failure = "stop"
         );
         let config = InstanceConfig::parse(recipe.as_bytes()).unwrap();
         assert_eq!(config.contract_recipe_version, 1);
-        assert_eq!(config.contract_catalog_version, 2);
+        assert_eq!(config.contract_catalog_version, 3);
         assert_eq!(
             config.contract_read.as_slice()[0].as_bytes(),
             b"filesystem.**"
@@ -2676,7 +2676,7 @@ failure = "stop"
             Err(ConfigError::DerivedField)
         );
 
-        let invalid_profile = VALID.replace("catalog = 2", "catalog = 99");
+        let invalid_profile = VALID.replace("catalog = 3", "catalog = 99");
         assert_eq!(
             InstanceConfig::parse(invalid_profile.as_bytes()),
             Err(ConfigError::InvalidContract)
@@ -3417,10 +3417,10 @@ failure = "stop"
             .unwrap();
         assert_eq!(c.dispatch_mode, DispatchMode::Selective);
         // catalog is pinned to the compiled CATALOG_VERSION: valid re-set ok, wrong version rejected
-        c.apply_override(b"contract.catalog", b"2").unwrap();
-        assert_eq!(c.contract_catalog_version, 2);
-        assert!(c.apply_override(b"contract.catalog", b"3").is_err());
-        assert_eq!(c.contract_catalog_version, 2);
+        c.apply_override(b"contract.catalog", b"3").unwrap();
+        assert_eq!(c.contract_catalog_version, 3);
+        assert!(c.apply_override(b"contract.catalog", b"4").is_err());
+        assert_eq!(c.contract_catalog_version, 3);
         assert!(c.apply_override(b"no.such.key", b"\"x\"").is_err());
         assert!(c.apply_override(b"contract.digest", b"\"x\"").is_err());
     }

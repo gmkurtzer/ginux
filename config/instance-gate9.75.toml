@@ -21,7 +21,7 @@ backend = "ptrace-native"
 
 [contract]
 version = 1
-catalog = 2
+catalog = 3
 default = "deny"
 allow = ["*"]
 deny = ["device.mmio.direct", "device.dma.direct", "network.packet.raw", "ioctl.*"]

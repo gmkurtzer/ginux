@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-pub const CATALOG_VERSION: u32 = 2;
+pub const CATALOG_VERSION: u32 = 3;
 pub const MAX_OPERATIONS: usize = 192;
 pub const DIGEST_HEX_BYTES: usize = 64;
 
@@ -1668,6 +1668,42 @@ pub static CATALOG: &[Operation] = &[
         "host VM backing"
     ),
     operation!(
+        "device.node.read",
+        Device,
+        Partial,
+        Action::Mediate,
+        "a node the contract admits reading",
+        "test-devices",
+        "the tree's own nodes"
+    ),
+    operation!(
+        "device.node.write",
+        Device,
+        Partial,
+        Action::Mediate,
+        "a node the contract admits writing",
+        "test-devices",
+        "the tree's own nodes"
+    ),
+    operation!(
+        "device.node.ioctl",
+        Device,
+        Partial,
+        Action::Mediate,
+        "answered by the tree, not the host device",
+        "test-devices",
+        "a non-terminal node reports ENOTTY"
+    ),
+    operation!(
+        "device.node.map",
+        Device,
+        Partial,
+        Action::Mediate,
+        "a mapping of a node the contract admits",
+        "test-devices",
+        "the mapping is the host device's"
+    ),
+    operation!(
         "device.mmio.direct",
         Device,
         Denied,
@@ -2617,7 +2653,7 @@ mod tests {
             .filter(|rule| rule.provenance == Provenance::InstanceAllow)
             .count();
         assert_eq!(selected, 2);
-        assert_eq!(CATALOG_VERSION, 2);
+        assert_eq!(CATALOG_VERSION, 3);
     }
 
     #[test]

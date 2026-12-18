@@ -10316,6 +10316,17 @@ fn supervise_native(
             Some("device.console.read")
         } else if matches!(syscall, 1 | 18 | 20 | 296 | 328) && on_console {
             Some("device.console.write")
+        } else if device_descriptor.is_some() {
+            // A call on a node of the tree. The console keeps its own
+            // operations above; everything else the tree serves is named
+            // here, so a contract can speak about it at all.
+            match syscall {
+                0 | 17 | 19 | 295 | 327 => Some("device.node.read"),
+                1 | 18 | 20 | 296 | 328 => Some("device.node.write"),
+                16 => Some("device.node.ioctl"),
+                9 => Some("device.node.map"),
+                _ => None,
+            }
         } else if mode == 3 && matches!(syscall, 42 | 49) {
             match (
                 native_socket_protocol(descriptor_table, &socket_objects, registers.rdi),
@@ -10697,6 +10708,35 @@ fn supervise_native(
         }
         write_all(b" action=");
         match decision.action {
+            // An ioctl on a node of the tree that is not a terminal.
+            //
+            // The tree's plain nodes are not terminals, and Linux answers
+            // ENOTTY for a terminal request on one -- which is how
+            // `isatty()` decides. Answering here keeps that true of the
+            // node the instance sees rather than of whatever host device
+            // happens to back it.
+            Action::Mediate
+                if mode == 3
+                    && syscall == 16
+                    && device_descriptor.is_some_and(|(node, _, _)| node < FIRST_TERMINAL_NODE) =>
+            {
+                const ENOTTY: i64 = 25;
+                let node = device_descriptor.map_or(0, |(node, _, _)| node);
+                write_all(b"emulate surface=virtual-device-ioctl path=");
+                write_all(virtual_device_path(VIRTUAL_DEVICES[node].path));
+                write_all(b" result=");
+                write_i64(-ENOTTY);
+                write_all(b"\n");
+                registers.orig_rax = u64::MAX;
+                task.awaiting_exit = true;
+                task.override_exit = true;
+                task.override_result = -ENOTTY;
+                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                {
+                    native_fail(instance, pid, b"native virtual device ioctl failed");
+                }
+            }
             // A read or a write of a device the object does not admit.
             //
             // The tree opens the host device with the caller's own flags, so

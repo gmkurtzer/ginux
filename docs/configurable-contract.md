@@ -8,7 +8,7 @@ not contract policy.
 ```toml
 [contract]
 version = 1
-catalog = 2
+catalog = 3
 default = "deny"
 allow = ["filesystem.*", "proc.*", "sys.*", "time.*"]
 deny = ["device.mmio.direct", "device.dma.direct", "network.packet.raw"]
