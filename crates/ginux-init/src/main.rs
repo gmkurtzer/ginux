@@ -7046,6 +7046,17 @@ fn supervise_native(
                 }
             }
             if task.virtual_id == root_virtual {
+                // The instance is ending. Every device the tree handed out
+                // loses its rights first, so a task still running between
+                // here and its kill cannot read or write one on the way
+                // down. The descriptors stay in their tables; what they no
+                // longer carry is authority.
+                let revoked = native_device_revoke_all(&mut device_objects);
+                if revoked != 0 {
+                    write_all(b"GINUX_NATIVE_DEVICE: revoked=");
+                    write_u64(revoked as u64);
+                    write_all(b" reason=instance-teardown\n");
+                }
                 for descendant in tasks.iter().flatten() {
                     if descendant.tracing {
                         let _ = ptrace(PTRACE_KILL, descendant.host_pid, 0, 0);
@@ -14490,6 +14501,27 @@ fn native_device_allocate(
         return None;
     }
     Some(object)
+}
+
+/// Take the rights from every device the tree has handed out.
+///
+/// A descriptor survives revocation -- the task still holds the number, and
+/// closing it from outside would need a syscall injected into a task that
+/// may be mid-call. What it loses is the authority: the object stops
+/// admitting reads and writes, and the gate that consults it refuses them
+/// from the next call onward. Returns how many objects were still live.
+fn native_device_revoke_all(
+    objects: &mut [NativeDeviceObject; NATIVE_DEVICE_OBJECT_LIMIT],
+) -> usize {
+    let mut revoked = 0usize;
+    for object in objects.iter_mut().filter(|object| object.in_use) {
+        if object.read || object.write {
+            revoked += 1;
+        }
+        object.read = false;
+        object.write = false;
+    }
+    revoked
 }
 
 fn native_device_retain_table(
