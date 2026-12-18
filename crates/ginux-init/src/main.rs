@@ -43,11 +43,11 @@ use crate::process_hooks::{
     SYS_PIPE2, SYS_READ, SYS_RSEQ, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS,
 };
 use crate::supervisor::{
-    descriptor_object_id, exit_process, host_root_is_real, install_trace_filter, line,
-    managed_host_identity, ptrace, read_tracee_word, standard_stream_refusal, stopped, syscall0,
-    syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, virtual_sysinfo, wait, write_all,
-    write_i64, write_u64, UserRegs, AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EBADF,
-    ECHILD, EINVAL, EMFILE, ENOSYS, EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS,
+    descriptor_object_id, drop_capabilities, exit_process, host_root_is_real, install_trace_filter,
+    line, managed_host_identity, ptrace, read_tracee_word, standard_stream_refusal, stopped,
+    syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, virtual_sysinfo, wait,
+    write_all, write_i64, write_u64, UserRegs, AT_FDCWD, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID,
+    EBADF, ECHILD, EINVAL, EMFILE, ENOSYS, EPERM, ESRCH, O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS,
     PTRACE_CONT, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK, PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG,
     PTRACE_GETREGS, PTRACE_KILL, PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK,
     PTRACE_O_TRACESECCOMP, PTRACE_O_TRACESYSGOOD, PTRACE_PEEKTEXT, PTRACE_POKETEXT,
@@ -3239,65 +3239,6 @@ fn native_main(
     )
 }
 
-/// Shed every capability the task holds.
-///
-/// Dropping to an unprivileged uid clears capabilities as a side effect, so
-/// a host-root launch ends with none. A namespaced root has no uid to drop
-/// to, and would otherwise keep the full namespaced set: `CapEff` of
-/// `000001ffffffffff` against `0000000000000000` for the same workload. The
-/// difference is not theoretical -- `console-getty` asks for `TTYVHangup`,
-/// which needs `CAP_SYS_TTY_CONFIG`; where that harmlessly fails for an
-/// unprivileged instance it succeeds for a namespaced-root one and hangs up
-/// the console out from under `agetty`.
-///
-/// The bounding set goes first, while `CAP_SETPCAP` is still held.
-fn native_drop_capabilities() -> bool {
-    const SYS_CAPSET: usize = 126;
-    const PR_CAPBSET_DROP: usize = 24;
-    const CAP_LAST_CAP: usize = 40;
-    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-    #[repr(C)]
-    struct CapHeader {
-        version: u32,
-        pid: i32,
-    }
-    #[repr(C)]
-    struct CapData {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-    for capability in 0..=CAP_LAST_CAP {
-        // A capability already absent reports EINVAL or EPERM; only the
-        // final state matters, which capset below makes authoritative.
-        let _ = unsafe { syscall5(SYS_PRCTL, PR_CAPBSET_DROP, capability, 0, 0, 0) };
-    }
-    let header = CapHeader {
-        version: LINUX_CAPABILITY_VERSION_3,
-        pid: 0,
-    };
-    let data = [
-        CapData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        },
-        CapData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        },
-    ];
-    let cleared = unsafe {
-        syscall2(
-            SYS_CAPSET,
-            &header as *const _ as usize,
-            data.as_ptr() as usize,
-        )
-    };
-    cleared >= 0
-}
-
 fn native_tracee(
     root_path: *const u8,
     mode: usize,
@@ -3377,7 +3318,7 @@ fn native_tracee(
         }
     }
     // After chroot, which needs CAP_SYS_CHROOT, and after any uid change.
-    if !native_drop_capabilities() {
+    if !drop_capabilities() {
         native_tracee_setup_fail(129);
     }
     if unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
@@ -13179,6 +13120,11 @@ fn reduce_native_supervisor_authority(
             pid,
             b"native supervisor identity reduction failed",
         );
+    }
+    // A namespaced root keeps its uid, and with it the namespaced capability
+    // set the line below promises is gone.
+    if !drop_capabilities() {
+        native_fail(instance, pid, b"native supervisor capability drop failed");
     }
     if unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
         native_fail(instance, pid, b"native supervisor no-new-privileges failed");

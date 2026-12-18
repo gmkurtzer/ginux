@@ -384,6 +384,16 @@ host_root_is_real() {
     test "$map_inner" = 0 && test "$map_outer" = 0 && test "$map_count" = 4294967295
 }
 
+# Mirrors the CLI's choice to run the helper without sudo: a caller that is
+# root, or that set GINUX_UNPRIVILEGED for a deployment it owns. sudo would
+# discard the GINUX_* settings that locate such a deployment.
+helper_runs_directly() {
+    case ${GINUX_UNPRIVILEGED:-} in
+        ''|0) test "$(id -u)" -eq 0 ;;
+        *) return 0 ;;
+    esac
+}
+
 # How the runtime is launched. It chroots into the instance root, which needs
 # CAP_SYS_CHROOT; an unprivileged caller obtains that from a user namespace
 # that maps its own uid to 0. The runtime then recognises that root as
@@ -1074,7 +1084,11 @@ EOF
         case "$rows:$columns:$extra" in
             *[!0-9:]*|0:*|*:0:*|*:*:?*) return 0 ;;
         esac
-        sudo -n "$0" --protocol 1 resize "$name" "$rows" "$columns" </dev/null >/dev/null 2>&1 || true
+        if helper_runs_directly; then
+            "$0" --protocol 1 resize "$name" "$rows" "$columns" </dev/null >/dev/null 2>&1 || true
+        else
+            sudo -n "$0" --protocol 1 resize "$name" "$rows" "$columns" </dev/null >/dev/null 2>&1 || true
+        fi
     }
     cleanup_attach() {
         trap - 0 HUP INT TERM TSTP USR1 WINCH
