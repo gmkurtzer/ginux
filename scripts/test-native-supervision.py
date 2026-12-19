@@ -585,11 +585,44 @@ port_forwards = ["udp/lo/18083/18081"]'''))
                 f"inbound SCM_RIGHTS sender failed: {rights_errors[0]} exit={code}\n{out}")
         fixture = [line for line in out.splitlines()
                    if line.startswith("GINUX_FIXTURE: ")]
-        check("inbound SCM_RIGHTS descriptors are reclaimed", code == 0 and fixture == [
+        check("inbound SCM_RIGHTS descriptors are refused", code == 0 and fixture == [
             "GINUX_FIXTURE: inbound-rights-recvmsg=-1",
             "GINUX_FIXTURE: inbound-rights-recvmsg-closed=1",
             "GINUX_FIXTURE: inbound-rights-recvmmsg=-1",
             "GINUX_FIXTURE: inbound-rights-recvmmsg-closed=1"], code, out)
+
+        # The program cannot get one past the refusal with a header the kernel
+        # cannot store or control messages the kernel itself writes over. The
+        # refusal is the process's descriptor limit, which other threads of the
+        # program must not run into.
+        received_path = root / "tmp/received-rights.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(received_path))
+            received_path.chmod(0o777)
+            server.listen(1)
+            server.settimeout(10)
+
+            def send_descriptors():
+                connection, _ = server.accept()
+                with connection:
+                    connection.settimeout(10)
+                    while connection.recv(1):
+                        socket.send_fds(connection, [b"r"], [0])
+
+            sender = threading.Thread(target=send_descriptors, daemon=True)
+            sender.start()
+            code, out = run("|received-rights", credential_config, configured_launch=True)
+            sender.join(timeout=12)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("a message cannot hide the descriptors it carries", code == 0 and fixture == [
+            "GINUX_FIXTURE: second-header=1", "GINUX_FIXTURE: second-header-kept=0",
+            "GINUX_FIXTURE: overlapping-control=-1", "GINUX_FIXTURE: overlapping-control-kept=0",
+            "GINUX_FIXTURE: limit-failures=0", "GINUX_FIXTURE: truncated-control=1",
+            "GINUX_FIXTURE: non-unix-open-after-recvmsg=1",
+            "GINUX_FIXTURE: passpidfd-rights=-1", "GINUX_FIXTURE: passpidfd-rights-kept=0",
+            "GINUX_FIXTURE: own-table-receive=1",
+            "GINUX_FIXTURE: interrupted-recvmsg=-4", "GINUX_FIXTURE: handler-limit-restored=1",
+            "GINUX_FIXTURE: exec-beside-receive=1"], code, out)
         code, out = run("W-socket-families", credential_config, configured_launch=True)
         fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
         check("unsupported socket families fail before host effect", code == 0 and fixture == [
