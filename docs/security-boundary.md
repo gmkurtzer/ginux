@@ -70,7 +70,11 @@ A per-instance read/write commit barrier keeps policy resolution and kernel
 execution on one stable namespace generation, including admitted exec and
 inotify paths. Successful exec retires the owning replay state and lease;
 separate-process death can release only its own lease, while interruption of a
-shared-address-space private replay fails the instance closed. The detailed
+shared-address-space private replay fails the instance closed, except when an
+exec in the same thread group succeeds with no `vfork` child that may share
+that address space (if the exec returns an error, its caller dies, or a `vfork`
+child may keep the old address space alive, the instance still fails closed).
+The detailed
 support, denial, resource, liveness, and issue #290
 traceability record is [filesystem-mediation.md](filesystem-mediation.md).
 
@@ -97,9 +101,11 @@ Unprivileged code inside an instance can still terminate the instance, in both
 paranoid and the default selective dispatch, through the cases that keep
 failing closed while replay snapshots are created per call:
 
-- a task killed during a clone3 replay, whatever its address space;
-- a thread killed during a path replay, even when its whole thread group dies
-  with it;
+- a task killed during a clone3 replay, except when an exec in the same
+  thread group succeeds with no `vfork` child that may share that address
+  space (a clone3 that may itself have made such a child counts as one);
+- a thread killed during a path replay, except when an exec in the same thread
+  group succeeds with no `vfork` child that may share that address space;
 - a parent killed at the stop that reports its new child.
 
 This is an availability defect, not a confidentiality or integrity one: the
@@ -109,6 +115,14 @@ mapped in its blocked parent's address space. `make test-native-kill-at-stop`
 kills a task at each ptrace request Ginux makes on it in the entry, exit,
 path, Unix-send, and clone3 lanes and reports these cases as known
 limitations; every other kill must leave the instance running.
+
+Not covered: an `execve` by a thread other than the leader that fails after
+Linux has already ended the other threads, for example on a damaged ELF file.
+Linux reports the failed call's exit stop under the leader's pid, Ginux holds
+that stop behind the calling thread's own descriptor barrier, and the process
+stays stopped while it keeps its filesystem read lease, so every later
+filesystem writer in the instance waits. This predates worker-thread exec
+support.
 
 ## Trusted and excluded components
 

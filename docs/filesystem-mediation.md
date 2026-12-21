@@ -31,8 +31,13 @@ Each task lifetime receives a unique replay address. This prevents a mapping
 left in a `CLONE_VM` sibling's old address space by exec from colliding with a
 later task-table reuse. If a shared-address-space task dies during the private
 replay protocol, the instance fails closed rather than releasing a mapping
-that can still exist in a sibling. A separate-process address space disappears
-with its task, allowing only that task's lease to be released.
+that can still exist in a sibling, except when an exec in the same thread group
+succeeds with no `vfork` child that may share that address space (an exec that
+returns an error, a caller that dies, or a possible `vfork` child still fails
+closed; an exec that fails after Linux has ended the other threads hangs
+instead, see [security-boundary.md](security-boundary.md)). A separate-process
+address space disappears with its task, allowing only that task's lease to be
+released.
 
 Later readers are allowed while a writer waits. This is required for valid
 FIFO peers: a blocking read-open cannot prevent the write-open that completes

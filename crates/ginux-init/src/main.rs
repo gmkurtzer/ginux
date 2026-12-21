@@ -818,18 +818,9 @@ fn supervise_process_native(root_host_pid: usize, instance: &mut Instance) -> ! 
             process_native_fail(instance, root_host_pid, b"process wait-any failed");
         }
         let host_pid = waited as usize;
-        let mut former_tid = host_pid;
-        if stopped(status)
-            && (status as usize) >> 16 == PTRACE_EVENT_EXEC
-            && ptrace(
-                PTRACE_GETEVENTMSG,
-                host_pid,
-                0,
-                &mut former_tid as *mut _ as usize,
-            ) < 0
-        {
+        let Ok(former_tid) = ptrace_exec_former_tid(host_pid, status) else {
             process_native_fail(instance, root_host_pid, b"exec former tid read failed");
-        }
+        };
         let Some(task_index) = tasks
             .iter()
             .position(|task| task.is_some_and(|task| task.host_pid == former_tid))
@@ -3440,6 +3431,16 @@ struct NativeSupervisorTask {
     // mappings can disappear with an ordinary forked task, but a shared-VM
     // task cannot leave one behind for a sibling.
     shared_vm: bool,
+    // Non-zero while this task is a vfork child that has not yet exec'd,
+    // naming the thread-group ID whose address space it still shares.
+    vfork_parent_tgid: u32,
+    // Set when a sibling in this thread group died mid-replay while this task
+    // was inside execve. Cleared on PTRACE_EVENT_EXEC (if no vfork child keeps
+    // the old address space alive). Fatal if the exec returns an error before
+    // de_thread or the caller dies with no other pending exec in its group to
+    // take the mark. An exec that fails after de_thread is not detected: the
+    // process hangs instead (docs/security-boundary.md).
+    exec_interrupted_replay: bool,
     awaiting_exit: bool,
     override_exit: bool,
     override_result: i64,
@@ -3465,13 +3466,13 @@ struct NativeSupervisorTask {
     pending_socket_family: u16,
     pending_socket_type: u8,
     pending_getsockname: usize,
-    cgroup_procs_fds: [u64; NATIVE_PROC_FD_LIMIT / 64],
     pending_cgroup_procs_open: bool,
+    // O_CLOEXEC of a pending cgroup.procs or mountinfo open.
+    pending_open_cloexec: bool,
     capability_bounding: u64,
     personality: u64,
     seccomp_filtered: bool,
     pending_mountinfo_open: bool,
-    mountinfo_fd: i64,
     pending_recvmsg: usize,
     pending_recvmsg_count: u32,
     scm_rights_cleanup: NativeScmRightsCleanup,
@@ -3629,8 +3630,11 @@ struct NativeDescriptorTable {
     // Descriptors pipe2 created, until they are closed, replaced or dropped
     // by exec. Numbers past the bitmap are not followed.
     pipe_fds: [u64; NATIVE_PROC_FD_LIMIT / 64],
-    // Close-on-exec flags are meaningful only for console_fds and pipe_fds
-    // entries.
+    // Open descriptors on virtual cgroup.procs and /proc/self/mountinfo.
+    cgroup_procs_fds: [u64; NATIVE_PROC_FD_LIMIT / 64],
+    mountinfo_fd: i64,
+    // Close-on-exec flags for console_fds, pipe_fds, cgroup_procs_fds and
+    // mountinfo_fd.
     cloexec: [u64; NATIVE_PROC_FD_LIMIT / 64],
     socket_aliases: [NativeSocketAlias; NATIVE_SOCKET_FD_LIMIT],
     // Host PID of the tracee executing a descriptor-table mutation.
@@ -3643,6 +3647,8 @@ const EMPTY_NATIVE_DESCRIPTOR_TABLE: NativeDescriptorTable = NativeDescriptorTab
     console_fd: -1,
     console_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
     pipe_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
+    cgroup_procs_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
+    mountinfo_fd: -1,
     cloexec: [0; NATIVE_PROC_FD_LIMIT / 64],
     socket_aliases: [EMPTY_SOCKET_ALIAS; NATIVE_SOCKET_FD_LIMIT],
     mutation_owner: 0,
@@ -3714,9 +3720,23 @@ struct NativeSocketAlias {
     close_on_exec: bool,
 }
 
+/// The descriptor table a virtual kernel descriptor belongs to. Tasks that
+/// share a descriptor table share its virtual descriptors, so they are keyed
+/// by table and never by host PID; the type keeps the two from being mixed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NativeVirtualFdOwner(usize);
+
+impl NativeVirtualFdOwner {
+    const NONE: Self = Self(0);
+
+    const fn table(index: usize) -> Self {
+        Self(index + 1)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct NativeVirtualKernelFd {
-    owner: usize,
+    owner: NativeVirtualFdOwner,
     fd: i64,
     path: [u8; 192],
     path_len: usize,
@@ -3801,7 +3821,7 @@ impl NativeVirtualKernelState {
 }
 
 const EMPTY_VIRTUAL_KERNEL_FD: NativeVirtualKernelFd = NativeVirtualKernelFd {
-    owner: 0,
+    owner: NativeVirtualFdOwner::NONE,
     fd: -1,
     path: [0; 192],
     path_len: 0,
@@ -3862,7 +3882,7 @@ impl NativeProcSample {
 
 fn native_virtual_kernel_fd(
     entries: &[NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
     fd: i64,
 ) -> Option<&NativeVirtualKernelFd> {
     entries
@@ -3872,7 +3892,7 @@ fn native_virtual_kernel_fd(
 
 fn native_virtual_kernel_fd_mut(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
     fd: i64,
 ) -> Option<&mut NativeVirtualKernelFd> {
     entries
@@ -3882,7 +3902,7 @@ fn native_virtual_kernel_fd_mut(
 
 fn native_virtual_kernel_close(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
     fd: i64,
 ) -> bool {
     let Some(entry) = native_virtual_kernel_fd_mut(entries, owner, fd) else {
@@ -3894,7 +3914,7 @@ fn native_virtual_kernel_close(
 
 fn native_virtual_kernel_clear_owner(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
 ) {
     for entry in entries.iter_mut().filter(|entry| entry.owner == owner) {
         *entry = EMPTY_VIRTUAL_KERNEL_FD;
@@ -3903,7 +3923,7 @@ fn native_virtual_kernel_clear_owner(
 
 fn native_virtual_kernel_clear_range(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
     first: i64,
     last: i64,
 ) {
@@ -3917,15 +3937,27 @@ fn native_virtual_kernel_clear_range(
 
 fn native_virtual_kernel_fork(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    parent: usize,
-    child: usize,
+    parent: NativeVirtualFdOwner,
+    child: NativeVirtualFdOwner,
 ) -> bool {
-    let snapshot = *entries;
-    for inherited in snapshot.iter().filter(|entry| entry.owner == parent) {
-        let Some(slot) = entries.iter_mut().find(|entry| entry.owner == 0) else {
+    if parent == child {
+        return true;
+    }
+    // Copies go to free slots and carry the child's owner, so walking the
+    // table in place visits each of the parent's entries once without a
+    // stack copy of the whole table.
+    for index in 0..entries.len() {
+        if entries[index].owner != parent {
+            continue;
+        }
+        let inherited = entries[index];
+        let Some(slot) = entries
+            .iter_mut()
+            .find(|entry| entry.owner == NativeVirtualFdOwner::NONE)
+        else {
             return false;
         };
-        *slot = *inherited;
+        *slot = inherited;
         slot.owner = child;
     }
     true
@@ -3933,7 +3965,7 @@ fn native_virtual_kernel_fork(
 
 fn native_virtual_kernel_exec(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
 ) {
     for entry in entries
         .iter_mut()
@@ -3945,7 +3977,7 @@ fn native_virtual_kernel_exec(
 
 fn native_virtual_kernel_allocate(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
     path: &[u8],
     flags: u64,
     close_on_exec: bool,
@@ -3960,7 +3992,9 @@ fn native_virtual_kernel_allocate(
     {
         candidate = candidate.checked_add(1)?;
     }
-    let slot = entries.iter_mut().find(|entry| entry.owner == 0)?;
+    let slot = entries
+        .iter_mut()
+        .find(|entry| entry.owner == NativeVirtualFdOwner::NONE)?;
     *slot = EMPTY_VIRTUAL_KERNEL_FD;
     slot.owner = owner;
     slot.fd = candidate;
@@ -3973,7 +4007,7 @@ fn native_virtual_kernel_allocate(
 
 fn native_virtual_kernel_duplicate(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
     old_fd: i64,
     requested: Option<i64>,
     close_on_exec: bool,
@@ -3995,7 +4029,9 @@ fn native_virtual_kernel_duplicate(
     if let Some(existing) = native_virtual_kernel_fd_mut(entries, owner, new_fd) {
         *existing = EMPTY_VIRTUAL_KERNEL_FD;
     }
-    let slot = entries.iter_mut().find(|entry| entry.owner == 0)?;
+    let slot = entries
+        .iter_mut()
+        .find(|entry| entry.owner == NativeVirtualFdOwner::NONE)?;
     *slot = original;
     slot.fd = new_fd;
     slot.close_on_exec = close_on_exec;
@@ -4004,7 +4040,7 @@ fn native_virtual_kernel_duplicate(
 
 fn native_virtual_kernel_duplicate_at_least(
     entries: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
-    owner: usize,
+    owner: NativeVirtualFdOwner,
     old_fd: i64,
     minimum: i64,
     close_on_exec: bool,
@@ -4021,6 +4057,7 @@ fn native_virtual_kernel_duplicate_at_least(
 
 fn native_virtual_kernel_path(
     host_pid: usize,
+    table_owner: NativeVirtualFdOwner,
     directory_fd: i64,
     address: usize,
     entries: &[NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
@@ -4030,7 +4067,7 @@ fn native_virtual_kernel_path(
     let input_len = read_tracee_c_string(host_pid, address, &mut input)?;
     let mut length = 0usize;
     if input.first() != Some(&b'/') {
-        let directory = native_virtual_kernel_fd(entries, host_pid, directory_fd)?;
+        let directory = native_virtual_kernel_fd(entries, table_owner, directory_fd)?;
         native_buffer_append(output, &mut length, &directory.path[..directory.path_len])?;
         if length > 1 && output[length - 1] != b'/' {
             native_buffer_append(output, &mut length, b"/")?;
@@ -4252,7 +4289,13 @@ fn native_virtual_kernel_exists(
             else {
                 return false;
             };
-            if native_virtual_kernel_fd(virtual_fds, supervisor.host_pid, fd as i64).is_some() {
+            if native_virtual_kernel_fd(
+                virtual_fds,
+                NativeVirtualFdOwner::table(supervisor.descriptor_table),
+                fd as i64,
+            )
+            .is_some()
+            {
                 return true;
             }
             let mut live = [0u64; NATIVE_PROC_FD_LIMIT / 64];
@@ -5397,10 +5440,9 @@ fn native_virtual_kernel_getdents(
                             add(&name[..name_len], if leaf == b"fd" { 10 } else { 8 })?;
                         }
                     }
-                    for descriptor in virtual_fds
-                        .iter()
-                        .filter(|descriptor| descriptor.owner == supervisor.host_pid)
-                    {
+                    for descriptor in virtual_fds.iter().filter(|descriptor| {
+                        descriptor.owner == NativeVirtualFdOwner::table(supervisor.descriptor_table)
+                    }) {
                         let mut name = [0u8; 20];
                         let mut name_len = 0usize;
                         native_buffer_append_u64(&mut name, &mut name_len, descriptor.fd as u64)?;
@@ -6161,6 +6203,8 @@ fn supervise_native(
         console_fd: INSTANCE_CONSOLE_FD as i64,
         console_fds: root_console_fds,
         pipe_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
+        cgroup_procs_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
+        mountinfo_fd: -1,
         cloexec: [0; NATIVE_PROC_FD_LIMIT / 64],
         socket_aliases: [EMPTY_SOCKET_ALIAS; NATIVE_SOCKET_FD_LIMIT],
         mutation_owner: 0,
@@ -6182,6 +6226,8 @@ fn supervise_native(
         virtual_id: root_virtual,
         start_ticks: 0,
         shared_vm: false,
+        vfork_parent_tgid: 0,
+        exec_interrupted_replay: false,
         awaiting_exit: false,
         override_exit: false,
         override_result: 0,
@@ -6200,13 +6246,12 @@ fn supervise_native(
         pending_socket_family: 0,
         pending_socket_type: 0,
         pending_getsockname: 0,
-        cgroup_procs_fds: [0; NATIVE_PROC_FD_LIMIT / 64],
         pending_cgroup_procs_open: false,
+        pending_open_cloexec: false,
         capability_bounding: (1u64 << 41) - 1,
         personality: 0,
         seccomp_filtered: false,
         pending_mountinfo_open: false,
-        mountinfo_fd: -1,
         pending_recvmsg: 0,
         pending_recvmsg_count: 0,
         scm_rights_cleanup: EMPTY_SCM_RIGHTS_CLEANUP,
@@ -6295,9 +6340,21 @@ fn supervise_native(
         if control_broker_pid > 0 && host_pid == control_broker_pid as usize {
             native_fail(instance, pid, b"native console control broker exited");
         }
+        // A thread that execs takes its leader's host PID, and the exec event
+        // is reported under that PID. The event message is the thread's own
+        // former TID, which its task and everything it holds are recorded by.
+        let Ok(former_tid) = ptrace_exec_former_tid(host_pid, status) else {
+            native_killed_or_fail(
+                instance,
+                pid,
+                host_pid,
+                b"native exec former TID read failed",
+            );
+            continue;
+        };
         let task_index = tasks
             .iter()
-            .position(|task| task.is_some_and(|task| task.host_pid == host_pid));
+            .position(|task| task.is_some_and(|task| task.host_pid == former_tid));
         let Some(task_index) = task_index else {
             let initial_child_stop = stopped(status) && ((status >> 8) & 0xff) as u8 == 19;
             let Some(pending_slot) = pending_child_stops.iter_mut().find(|child| **child == 0)
@@ -6322,33 +6379,143 @@ fn supervise_native(
             }
         }
         if !stopped(status) {
-            if task.clone_call.phase != native_clone::Phase::Idle {
-                // A dead caller cannot finish its private protocol. Terminate
-                // the instance rather than leave a shared-VM snapshot behind.
-                native_fail(
-                    instance,
-                    pid,
-                    b"native clone interrupted during private setup",
-                );
+            let tgid = processes.view(task.virtual_id).map_or(0, |view| view.tgid);
+            // A pending exec that dies before its own exec event was ended by
+            // a sibling's exec that won the race (de_thread), or with its
+            // whole group. Its mark passes to the group's other pending execs,
+            // which settle it at their exec event or death. With none left,
+            // nothing shows that the old address space is gone.
+            if task.exec_interrupted_replay {
+                let mut passed = false;
+                for (slot, entry) in tasks.iter_mut().enumerate() {
+                    if slot == task_index {
+                        continue;
+                    }
+                    if let Some(other) = entry.as_mut() {
+                        if native_pending_exec_in_group(other, &processes, tgid) {
+                            other.exec_interrupted_replay = true;
+                            passed = true;
+                        }
+                    }
+                }
+                if !passed {
+                    native_fail(instance, pid, b"native replay interrupted by aborted exec");
+                }
             }
-            if task.path_call.phase != native_path::Phase::Idle && task.shared_vm {
-                native_fail(
-                    instance,
-                    pid,
-                    b"native shared path interrupted during private setup",
-                );
+            // A caller that has taken its leader's host PID in de_thread and
+            // is killed at its exec event stop before that stop is read is
+            // reported dead under the leader's PID, without PTRACE_EVENT_EXEC.
+            // Linux reports a leader's exit only once the rest of its group
+            // is gone, so a pending exec still recorded in this group is that
+            // caller: release it too, so that its lease and barrier are not
+            // leaked. This does not cover an exec that fails after de_thread
+            // (a damaged ELF): its syscall-exit stop arrives first, under the
+            // leader's PID, and stays deferred behind the caller's own
+            // descriptor barrier, so the process hangs.
+            let is_leader = processes
+                .view(task.virtual_id)
+                .is_ok_and(|view| view.tgid == view.id.pid);
+            if is_leader {
+                for slot in 0..tasks.len() {
+                    if slot == task_index {
+                        continue;
+                    }
+                    let is_pending_exec = tasks[slot].is_some_and(|other| {
+                        native_pending_exec_in_group(&other, &processes, tgid)
+                    });
+                    if is_pending_exec {
+                        let mut caller = tasks[slot].unwrap();
+                        if caller.exec_interrupted_replay {
+                            native_fail(
+                                instance,
+                                pid,
+                                b"native replay interrupted by aborted exec",
+                            );
+                        }
+                        if !native_release_task(
+                            slot,
+                            &mut caller,
+                            &tasks,
+                            &mut deferred_stops,
+                            &mut filesystem_barrier,
+                            &mut descriptor_tables,
+                            &mut socket_objects,
+                            &mut virtual_kernel_fds,
+                        ) {
+                            native_fail(instance, pid, b"native aborted exec caller barrier lost");
+                        }
+                        pid_map.remove(caller.host_pid);
+                        let _ = processes.exit(caller.virtual_id, 128 + (status & 0x7f));
+                        let _ = processes.reap_thread(caller.virtual_id);
+                        tasks[slot] = None;
+                    }
+                }
+            }
+            // An exec kills the other threads of its group in the middle of
+            // whatever they were doing. Only defer the fail-closed check until
+            // the exec's outcome is known, and never when a vfork child may
+            // still share the group's address space: a known one, one whose
+            // creation stop is not yet matched to its parent, or one this
+            // task's own clone (CLONE_VM without CLONE_THREAD, as posix_spawn
+            // makes) may have created before its creation stop was read.
+            let interrupted_clone = task.clone_call.phase != native_clone::Phase::Idle;
+            let interrupted_path =
+                task.path_call.phase != native_path::Phase::Idle && task.shared_vm;
+            if interrupted_clone || interrupted_path {
+                let clone_flags = task.clone_call.flags();
+                let own_vfork_child = task.clone_call.phase == native_clone::Phase::Call
+                    && clone_flags & crate::process_hooks::CLONE_VM != 0
+                    && clone_flags & crate::process_hooks::CLONE_THREAD == 0;
+                let mut marked_exec = false;
+                if !own_vfork_child
+                    && !native_group_has_vfork_child(&tasks, &pending_child_stops, tgid)
+                {
+                    for (slot, entry) in tasks.iter_mut().enumerate() {
+                        if slot == task_index {
+                            continue;
+                        }
+                        if let Some(exec_task) = entry.as_mut() {
+                            if native_pending_exec_in_group(exec_task, &processes, tgid) {
+                                exec_task.exec_interrupted_replay = true;
+                                marked_exec = true;
+                            }
+                        }
+                    }
+                }
+                if !marked_exec {
+                    if interrupted_clone {
+                        // A dead caller cannot finish its private protocol. Terminate
+                        // the instance rather than leave a shared-VM snapshot behind.
+                        native_fail(
+                            instance,
+                            pid,
+                            b"native clone interrupted during private setup",
+                        );
+                    } else {
+                        native_fail(
+                            instance,
+                            pid,
+                            b"native shared path interrupted during private setup",
+                        );
+                    }
+                }
             }
             // A non-CLONE child has a private mm. Its immutable replay mapping
             // is destroyed with the task, so no tracee cleanup syscall is
             // required before releasing the task-owned lease.
             task.path_call = native_path::Pending::empty();
-            if task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::None
-                && !filesystem_barrier.release(task_index, task.host_pid, task.filesystem_lease)
-            {
+            if !native_release_task(
+                task_index,
+                &mut task,
+                &tasks,
+                &mut deferred_stops,
+                &mut filesystem_barrier,
+                &mut descriptor_tables,
+                &mut socket_objects,
+                &mut virtual_kernel_fds,
+            ) {
                 native_fail(instance, pid, b"native filesystem barrier release failed");
             }
-            task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
-            task.filesystem_wait = ginux_fs_policy::namespace_commit::Lease::None;
             let exit_status = if status & 0x7f == 0 {
                 status >> 8
             } else {
@@ -6374,23 +6541,12 @@ fn supervise_native(
                     .unwrap_or(0)
             };
             pid_map.remove(task.host_pid);
-            native_virtual_kernel_clear_owner(&mut virtual_kernel_fds, task.host_pid);
             task.tracing = false;
             // A caller killed inside a two-part close_range or a duplicate's
             // source check leaves no pending state behind.
             task.close_range_split = NativeCloseRangeSplit::IDLE;
             task.pending_protected_duplicate = false;
             task.pending_device_arguments = None;
-            if task.descriptor_barrier != usize::MAX {
-                let barrier = task.descriptor_barrier;
-                if descriptor_tables[barrier].mutation_owner == task.host_pid {
-                    descriptor_tables[barrier].mutation_owner = 0;
-                }
-                task.descriptor_barrier = usize::MAX;
-            }
-            // A stop deferred for this task must never be replayed: not on
-            // the dead task, and not on the next task in its slot.
-            deferred_stops[task_index] = 0;
             if thread_exit {
                 processes
                     .reap_thread(task.virtual_id)
@@ -6398,15 +6554,6 @@ fn supervise_native(
                 tasks[task_index] = None;
             } else {
                 tasks[task_index] = Some(task);
-            }
-            if !tasks.iter().flatten().any(|candidate| {
-                candidate.tracing && candidate.descriptor_table == task.descriptor_table
-            }) {
-                native_socket_release_table(
-                    &descriptor_tables[task.descriptor_table],
-                    &mut socket_objects,
-                );
-                descriptor_tables[task.descriptor_table] = EMPTY_NATIVE_DESCRIPTOR_TABLE;
             }
             // Linux may report the parent's SIGCHLD delivery stop before the
             // tracer receives the child's final exit status. That early
@@ -6493,11 +6640,6 @@ fn supervise_native(
             }
             let child_start_ticks =
                 clock_nanoseconds(CLOCK_MONOTONIC).saturating_sub(instance_start_ns) / 10_000_000;
-            if mode == 3
-                && !native_virtual_kernel_fork(&mut virtual_kernel_fds, host_pid, child_host_pid)
-            {
-                native_fail(instance, pid, b"native virtual descriptor table full");
-            }
             let Some(child_slot) = tasks.iter().position(Option::is_none) else {
                 native_fail(instance, pid, b"native task table full");
             };
@@ -6537,23 +6679,14 @@ fn supervise_native(
             let descriptor_table = if shares_files {
                 task.descriptor_table
             } else {
-                let Some(table) = descriptor_tables.iter().position(|table| !table.in_use) else {
-                    native_fail(instance, pid, b"native descriptor table pool full");
-                };
-                descriptor_tables[table] = descriptor_tables[task.descriptor_table];
-                native_socket_retain_table(&descriptor_tables[table], &mut socket_objects)
-                    .unwrap_or_else(|| {
-                        native_fail(instance, pid, b"native socket reference overflow")
-                    });
-                descriptor_tables[table].in_use = true;
-                descriptor_tables[table].generation = next_descriptor_generation;
-                next_descriptor_generation = next_descriptor_generation
-                    .checked_add(1)
-                    .unwrap_or_else(|| {
-                        native_fail(instance, pid, b"native descriptor generation exhausted")
-                    });
-                descriptor_tables[table].mutation_owner = 0;
-                table
+                native_unshare_descriptor_table(
+                    task.descriptor_table,
+                    &mut descriptor_tables,
+                    &mut socket_objects,
+                    &mut virtual_kernel_fds,
+                    &mut next_descriptor_generation,
+                )
+                .unwrap_or_else(|reason| native_fail(instance, pid, reason))
             };
             if next_path_snapshot_slot >= native_path::MAX_SLOTS {
                 native_fail(instance, pid, b"native path snapshot lifetime limit");
@@ -6577,6 +6710,16 @@ fn supervise_native(
                 virtual_id: child_virtual,
                 start_ticks: child_start_ticks,
                 shared_vm: event == PTRACE_EVENT_CLONE,
+                vfork_parent_tgid: if event == PTRACE_EVENT_VFORK {
+                    if task.vfork_parent_tgid != 0 {
+                        task.vfork_parent_tgid
+                    } else {
+                        processes.view(task.virtual_id).map_or(0, |view| view.tgid)
+                    }
+                } else {
+                    0
+                },
+                exec_interrupted_replay: false,
                 awaiting_exit: false,
                 override_exit: false,
                 override_result: 0,
@@ -6595,13 +6738,12 @@ fn supervise_native(
                 pending_socket_family: 0,
                 pending_socket_type: 0,
                 pending_getsockname: 0,
-                cgroup_procs_fds: task.cgroup_procs_fds,
                 pending_cgroup_procs_open: false,
+                pending_open_cloexec: false,
                 capability_bounding: task.capability_bounding,
                 personality: task.personality,
                 seccomp_filtered: task.seccomp_filtered,
                 pending_mountinfo_open: false,
-                mountinfo_fd: task.mountinfo_fd,
                 pending_recvmsg: 0,
                 pending_recvmsg_count: 0,
                 scm_rights_cleanup: EMPTY_SCM_RIGHTS_CLEANUP,
@@ -6670,16 +6812,19 @@ fn supervise_native(
         }
         if event == PTRACE_EVENT_EXEC {
             // The successful exec destroyed the old private pathname mapping.
-            // Release the read generation here because Linux reports the exec
-            // event instead of the ordinary syscall-exit cleanup path.
+            // Release the read generation and descriptor barrier here because
+            // Linux reports the exec event instead of the ordinary syscall-exit
+            // cleanup path.
             if task.path_call.phase != native_path::Phase::Idle {
                 task.path_call = native_path::Pending::empty();
             }
-            if task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::None {
-                if !filesystem_barrier.release(task_index, task.host_pid, task.filesystem_lease) {
-                    native_fail(instance, pid, b"native exec filesystem barrier lost");
-                }
-                task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
+            if !native_release_task_barriers(
+                task_index,
+                &mut task,
+                &mut filesystem_barrier,
+                &mut descriptor_tables,
+            ) {
+                native_fail(instance, pid, b"native exec filesystem barrier lost");
             }
             // The real exec ran with the caller's signal mask restored.  It
             // replaces the old address space before the private cleanup phase,
@@ -6691,6 +6836,18 @@ fn supervise_native(
                 }
                 task.replay_signal_mask = EMPTY_REPLAY_SIGNAL_MASK;
             }
+            let caller_tgid = processes.view(task.virtual_id).map_or(0, |view| view.tgid);
+            if task.exec_interrupted_replay
+                && native_group_has_vfork_child(&tasks, &pending_child_stops, caller_tgid)
+            {
+                native_fail(
+                    instance,
+                    pid,
+                    b"native replay interrupted while vfork child active",
+                );
+            }
+            task.exec_interrupted_replay = false;
+            task.vfork_parent_tgid = 0;
             // PTRACE_EVENT_EXEC replaces the successful exec's ordinary
             // syscall-exit stop. The new program therefore has no host call
             // pending when it begins, including if a signal stop arrives
@@ -6698,39 +6855,71 @@ fn supervise_native(
             task.awaiting_exit = false;
             task.override_exit = false;
             task.shared_vm = false;
-            let _ = processes.exec(task.virtual_id);
-            if mode == 3 {
-                native_virtual_kernel_exec(&mut virtual_kernel_fds, host_pid);
+            if former_tid == host_pid {
+                let _ = processes.exec(task.virtual_id);
+            } else {
+                // The caller goes on as its thread-group leader: same PID,
+                // parent and children. Linux reports the death of every other
+                // thread before this event but never the old leader's, so
+                // what the leader held is released here.
+                let Some(leader_slot) = tasks.iter().position(|candidate| {
+                    candidate.is_some_and(|candidate| {
+                        candidate.tracing
+                            && candidate.host_pid == host_pid
+                            && processes
+                                .view(candidate.virtual_id)
+                                .is_ok_and(|view| view.tgid == caller_tgid)
+                    })
+                }) else {
+                    native_fail(instance, pid, b"native exec group leader missing");
+                };
+                let mut leader = tasks[leader_slot].unwrap();
+                if (leader.clone_call.phase != native_clone::Phase::Idle
+                    || leader.path_call.phase != native_path::Phase::Idle)
+                    && native_group_has_vfork_child(&tasks, &pending_child_stops, caller_tgid)
+                {
+                    native_fail(
+                        instance,
+                        pid,
+                        b"native leader replay interrupted while vfork child active",
+                    );
+                }
+                if !native_release_task(
+                    leader_slot,
+                    &mut leader,
+                    &tasks,
+                    &mut deferred_stops,
+                    &mut filesystem_barrier,
+                    &mut descriptor_tables,
+                    &mut socket_objects,
+                    &mut virtual_kernel_fds,
+                ) {
+                    native_fail(instance, pid, b"native exec leader barrier lost");
+                }
+                tasks[leader_slot] = None;
+                pid_map.remove(former_tid);
+                (task.virtual_id, _) = processes
+                    .exec_group(task.virtual_id)
+                    .unwrap_or_else(|_| native_fail(instance, pid, b"native virtual exec failed"));
+                task.host_pid = host_pid;
+                task.lifetime_pidfd = leader.lifetime_pidfd;
+                task.start_ticks = leader.start_ticks;
             }
             // Exec first unshares the descriptor table, then closes every
             // close-on-exec descriptor. Without its latest console open the
             // program is back to the instance console, as at its start.
-            let old_table = task.descriptor_table;
-            let shared = tasks.iter().enumerate().any(|(slot, candidate)| {
-                slot != task_index
-                    && candidate.is_some_and(|candidate| {
-                        candidate.tracing && candidate.descriptor_table == old_table
-                    })
-            });
-            if shared {
-                let Some(table) = descriptor_tables.iter().position(|table| !table.in_use) else {
-                    native_fail(instance, pid, b"native descriptor table pool full");
-                };
-                descriptor_tables[table] = descriptor_tables[old_table];
-                native_socket_retain_table(&descriptor_tables[table], &mut socket_objects)
-                    .unwrap_or_else(|| {
-                        native_fail(instance, pid, b"native socket reference overflow")
-                    });
-                descriptor_tables[table].in_use = true;
-                descriptor_tables[table].generation = next_descriptor_generation;
-                next_descriptor_generation = next_descriptor_generation
-                    .checked_add(1)
-                    .unwrap_or_else(|| {
-                        native_fail(instance, pid, b"native descriptor generation exhausted")
-                    });
-                descriptor_tables[table].mutation_owner = 0;
-                task.descriptor_table = table;
+            if native_table_shared(&tasks, task_index, task.descriptor_table) {
+                task.descriptor_table = native_unshare_descriptor_table(
+                    task.descriptor_table,
+                    &mut descriptor_tables,
+                    &mut socket_objects,
+                    &mut virtual_kernel_fds,
+                    &mut next_descriptor_generation,
+                )
+                .unwrap_or_else(|reason| native_fail(instance, pid, reason));
             }
+            let owner = NativeVirtualFdOwner::table(task.descriptor_table);
+            native_virtual_kernel_exec(&mut virtual_kernel_fds, owner);
             let table = &mut descriptor_tables[task.descriptor_table];
             native_socket_exec(table, &mut socket_objects);
             let latest_open = native_fd_contains(&table.console_fds, table.console_fd as usize);
@@ -6740,14 +6929,22 @@ fn supervise_native(
             for (pipe, cloexec) in table.pipe_fds.iter_mut().zip(table.cloexec) {
                 *pipe &= !cloexec;
             }
+            for (cg, cloexec) in table.cgroup_procs_fds.iter_mut().zip(table.cloexec) {
+                *cg &= !cloexec;
+            }
+            // A virtual mountinfo descriptor carries its own close-on-exec
+            // flag, which native_virtual_kernel_exec has just applied.
+            let mountinfo_closed = if table.mountinfo_fd >= VIRTUAL_KERNEL_FD_BASE {
+                native_virtual_kernel_fd(&virtual_kernel_fds, owner, table.mountinfo_fd).is_none()
+            } else {
+                table.mountinfo_fd >= 0
+                    && native_fd_contains(&table.cloexec, table.mountinfo_fd as usize)
+            };
+            if mountinfo_closed {
+                table.mountinfo_fd = -1;
+            }
             if latest_open && !native_fd_contains(&table.console_fds, table.console_fd as usize) {
                 table.console_fd = INSTANCE_CONSOLE_FD as i64;
-            }
-            if task.descriptor_barrier != usize::MAX {
-                if descriptor_tables[old_table].mutation_owner == task.host_pid {
-                    descriptor_tables[old_table].mutation_owner = 0;
-                }
-                task.descriptor_barrier = usize::MAX;
             }
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
@@ -7385,6 +7582,9 @@ fn supervise_native(
                     continue;
                 }
                 Phase::Call => {
+                    if task.exec_interrupted_replay {
+                        native_fail(instance, pid, b"native replay interrupted by failed exec");
+                    }
                     if !native_replay_signal_enter_private(host_pid, &mut task.replay_signal_mask) {
                         native_killed_or_fail(
                             instance,
@@ -7999,20 +8199,34 @@ fn supervise_native(
             if duplicated && registers.rax as i64 >= 0 {
                 native_fd_clear(&mut table.pipe_fds, registers.rax as usize);
             }
+            // Exec drops these by the table's close-on-exec bits, so the
+            // open sets the descriptor's bit either way: the number may have
+            // carried another descriptor's.
             if task.pending_mountinfo_open {
                 if registers.rax as i64 >= 0 {
-                    task.mountinfo_fd = registers.rax as i64;
+                    table.mountinfo_fd = registers.rax as i64;
+                    native_fd_assign(
+                        &mut table.cloexec,
+                        registers.rax as usize,
+                        task.pending_open_cloexec,
+                    );
                 }
                 task.pending_mountinfo_open = false;
             }
             if task.pending_cgroup_procs_open {
-                if registers.rax as i64 >= 0
-                    && !native_fd_set(&mut task.cgroup_procs_fds, registers.rax as usize)
-                {
-                    native_fail(instance, pid, b"native cgroup descriptor table full");
+                if registers.rax as i64 >= 0 {
+                    if !native_fd_set(&mut table.cgroup_procs_fds, registers.rax as usize) {
+                        native_fail(instance, pid, b"native cgroup descriptor table full");
+                    }
+                    native_fd_assign(
+                        &mut table.cloexec,
+                        registers.rax as usize,
+                        task.pending_open_cloexec,
+                    );
                 }
                 task.pending_cgroup_procs_open = false;
             }
+            task.pending_open_cloexec = false;
             if task.pending_recvmsg != 0 {
                 if registers.rax as i64 >= 0 {
                     let received = if task.syscall == 47 {
@@ -8234,23 +8448,6 @@ fn supervise_native(
                 }
             }
             if task.syscall == ginux_core::SYS_CLOSE_RANGE && registers.rax as i64 == 0 {
-                // Ranges without CLOSE_RANGE_CLOEXEC, with the bounds this
-                // call (or this part of a spanning one) ran with.
-                if task.close_range_first >= 0 {
-                    native_virtual_kernel_clear_range(
-                        &mut virtual_kernel_fds,
-                        host_pid,
-                        task.close_range_first,
-                        task.close_range_last,
-                    );
-                }
-                if task.close_range_first >= 0 && task.close_range_last >= 0 {
-                    native_fd_clear_range(
-                        &mut task.cgroup_procs_fds,
-                        task.close_range_first as usize,
-                        task.close_range_last as usize,
-                    );
-                }
                 // The console view follows every admitted close_range as the
                 // kernel ran it (the arguments may have been bounded above,
                 // and a spanning range runs as two parts, each followed at
@@ -8261,41 +8458,41 @@ fn supervise_native(
                 const CLOSE_RANGE_CLOEXEC: u64 = 4;
                 let first = ran_first as u32 as usize;
                 let last = ran_last as u32 as usize;
-                if ran_flags & CLOSE_RANGE_UNSHARE != 0 {
-                    let old_table = task.descriptor_table;
-                    let shared = tasks.iter().enumerate().any(|(slot, candidate)| {
-                        slot != task_index
-                            && candidate.is_some_and(|candidate| {
-                                candidate.tracing && candidate.descriptor_table == old_table
-                            })
-                    });
-                    if shared {
-                        let Some(new_table) =
-                            descriptor_tables.iter().position(|table| !table.in_use)
-                        else {
-                            native_fail(instance, pid, b"native descriptor table pool full");
-                        };
-                        descriptor_tables[new_table] = descriptor_tables[old_table];
-                        native_socket_retain_table(
-                            &descriptor_tables[new_table],
-                            &mut socket_objects,
-                        )
-                        .unwrap_or_else(|| {
-                            native_fail(instance, pid, b"native socket reference overflow")
-                        });
-                        descriptor_tables[new_table].in_use = true;
-                        descriptor_tables[new_table].generation = next_descriptor_generation;
-                        next_descriptor_generation = next_descriptor_generation
-                            .checked_add(1)
-                            .unwrap_or_else(|| {
-                                native_fail(
-                                    instance,
-                                    pid,
-                                    b"native descriptor generation exhausted",
-                                )
-                            });
-                        descriptor_tables[new_table].mutation_owner = 0;
-                        task.descriptor_table = new_table;
+                if ran_flags & CLOSE_RANGE_UNSHARE != 0
+                    && native_table_shared(&tasks, task_index, task.descriptor_table)
+                {
+                    task.descriptor_table = native_unshare_descriptor_table(
+                        task.descriptor_table,
+                        &mut descriptor_tables,
+                        &mut socket_objects,
+                        &mut virtual_kernel_fds,
+                        &mut next_descriptor_generation,
+                    )
+                    .unwrap_or_else(|reason| native_fail(instance, pid, reason));
+                }
+                // Ranges without CLOSE_RANGE_CLOEXEC, with the bounds this
+                // call (or this part of a spanning one) ran with. They close
+                // descriptors of the table the kernel closed them in: after
+                // CLOSE_RANGE_UNSHARE, the caller's new one.
+                if task.close_range_first >= 0 {
+                    native_virtual_kernel_clear_range(
+                        &mut virtual_kernel_fds,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
+                        task.close_range_first,
+                        task.close_range_last,
+                    );
+                }
+                if task.close_range_first >= 0 && task.close_range_last >= 0 {
+                    let table = &mut descriptor_tables[task.descriptor_table];
+                    native_fd_clear_range(
+                        &mut table.cgroup_procs_fds,
+                        task.close_range_first as usize,
+                        task.close_range_last as usize,
+                    );
+                    if (task.close_range_first..=task.close_range_last)
+                        .contains(&table.mountinfo_fd)
+                    {
+                        table.mountinfo_fd = -1;
                     }
                 }
                 let table = &mut descriptor_tables[task.descriptor_table];
@@ -9719,6 +9916,7 @@ fn supervise_native(
             match syscall {
                 2 | 21 | 83 | 84 | 89 => native_virtual_kernel_path(
                     host_pid,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
                     AT_FDCWD as i64,
                     registers.rdi as usize,
                     &virtual_kernel_fds,
@@ -9726,6 +9924,7 @@ fn supervise_native(
                 ),
                 257 | 258 | 262 | 263 | 267 | 269 | 332 | 439 => native_virtual_kernel_path(
                     host_pid,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
                     registers.rdi as i32 as i64,
                     registers.rsi as usize,
                     &virtual_kernel_fds,
@@ -9745,7 +9944,12 @@ fn supervise_native(
         };
         let virtual_inotify_watch = if mode == 3 && syscall == 254 {
             tracee_proc_self_fd_number(host_pid, registers.rsi as usize).is_some_and(|fd| {
-                native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64).is_some()
+                native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
+                    fd as i64,
+                )
+                .is_some()
             })
         } else {
             false
@@ -9902,7 +10106,7 @@ fn supervise_native(
                 } else {
                     native_virtual_kernel_allocate(
                         &mut virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         path,
                         flags,
                         flags & O_CLOEXEC != 0,
@@ -9919,7 +10123,7 @@ fn supervise_native(
                                 native_names_caller(&processes, task.virtual_id, pid)
                             }))
                 {
-                    task.mountinfo_fd = result;
+                    descriptor_tables[task.descriptor_table].mountinfo_fd = result;
                 }
                 write_all(b"emulate surface=virtual-kernel-open result=");
                 write_i64(result);
@@ -9984,14 +10188,17 @@ fn supervise_native(
                     && syscall == SYS_READ
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
                 let mut content = [0u8; 256 * 1024];
                 let generated = if native_virtual_kernel_directory(
@@ -10040,7 +10247,7 @@ fn supervise_native(
                     ) {
                         if let Some(entry) = native_virtual_kernel_fd_mut(
                             &mut virtual_kernel_fds,
-                            host_pid,
+                            NativeVirtualFdOwner::table(task.descriptor_table),
                             registers.rdi as i64,
                         ) {
                             entry.offset = entry.offset.saturating_add(count as u64);
@@ -10067,14 +10274,17 @@ fn supervise_native(
                     && syscall == SYS_WRITE
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
                 let writable = path.ends_with(b"/cgroup.procs")
                     || path.ends_with(b"/cgroup.subtree_control")
@@ -10100,14 +10310,17 @@ fn supervise_native(
                     && syscall == SYS_GETDENTS64_HOST as u64
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
                 let mut entries = [0u8; 32 * 1024];
                 let limit = core::cmp::min(registers.rdx as usize, entries.len());
@@ -10125,7 +10338,7 @@ fn supervise_native(
                     if write_tracee_bytes(host_pid, registers.rsi as usize, &entries[..length]) {
                         if let Some(entry) = native_virtual_kernel_fd_mut(
                             &mut virtual_kernel_fds,
-                            host_pid,
+                            NativeVirtualFdOwner::table(task.descriptor_table),
                             registers.rdi as i64,
                         ) {
                             entry.offset = next;
@@ -10180,7 +10393,7 @@ fn supervise_native(
                     && syscall == 16
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
@@ -10199,14 +10412,17 @@ fn supervise_native(
                     && syscall == 5
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let path = &descriptor.path[..descriptor.path_len];
                 let stat = native_virtual_kernel_stat(
                     path,
@@ -10350,13 +10566,17 @@ fn supervise_native(
                 } else {
                     proc_fd
                         .and_then(|fd| {
-                            native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, fd as i64)
-                                .map(|descriptor| {
-                                    let count = core::cmp::min(descriptor.path_len, target.len());
-                                    target[..count].copy_from_slice(&descriptor.path[..count]);
-                                    count
-                                })
-                                .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
+                            native_virtual_kernel_fd(
+                                &virtual_kernel_fds,
+                                NativeVirtualFdOwner::table(task.descriptor_table),
+                                fd as i64,
+                            )
+                            .map(|descriptor| {
+                                let count = core::cmp::min(descriptor.path_len, target.len());
+                                target[..count].copy_from_slice(&descriptor.path[..count]);
+                                count
+                            })
+                            .or_else(|| native_fd_instance_target(host_pid, fd, &mut target))
                         })
                         .or_else(|| {
                             if proc_fd.is_some() {
@@ -10403,14 +10623,14 @@ fn supervise_native(
                     && syscall == 8
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
                 let entry = native_virtual_kernel_fd_mut(
                     &mut virtual_kernel_fds,
-                    host_pid,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
                     registers.rdi as i64,
                 )
                 .unwrap();
@@ -10447,7 +10667,7 @@ fn supervise_native(
                 if matches!(syscall, SYS_DUP2 | SYS_DUP3)
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as u32 as i64,
                     )
                     .is_none()
@@ -10484,17 +10704,17 @@ fn supervise_native(
                     && syscall == 3
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                if registers.rdi as i64 == task.mountinfo_fd {
-                    task.mountinfo_fd = -1;
+                if registers.rdi as i64 == descriptor_tables[task.descriptor_table].mountinfo_fd {
+                    descriptor_tables[task.descriptor_table].mountinfo_fd = -1;
                 }
                 let result = if native_virtual_kernel_close(
                     &mut virtual_kernel_fds,
-                    host_pid,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
                     registers.rdi as i64,
                 ) {
                     0
@@ -10516,7 +10736,7 @@ fn supervise_native(
                     && matches!(syscall, 32 | 33 | 292)
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
@@ -10525,7 +10745,7 @@ fn supervise_native(
                 let close_on_exec = syscall == 292 && registers.rdx & O_CLOEXEC != 0;
                 let result = native_virtual_kernel_duplicate(
                     &mut virtual_kernel_fds,
-                    host_pid,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
                     registers.rdi as i64,
                     requested,
                     close_on_exec,
@@ -10546,21 +10766,24 @@ fn supervise_native(
                     && syscall == 72
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                     )
                     .is_some() =>
             {
-                let descriptor =
-                    *native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .unwrap();
+                let descriptor = *native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
+                    registers.rdi as i64,
+                )
+                .unwrap();
                 let result = match registers.rsi {
                     F_GETFD => i64::from(descriptor.close_on_exec) * FD_CLOEXEC as i64,
                     3 => descriptor.flags as i64,
                     4 => {
                         if let Some(entry) = native_virtual_kernel_fd_mut(
                             &mut virtual_kernel_fds,
-                            host_pid,
+                            NativeVirtualFdOwner::table(task.descriptor_table),
                             registers.rdi as i64,
                         ) {
                             entry.flags = (entry.flags & 3) | (registers.rdx & !3);
@@ -10570,7 +10793,7 @@ fn supervise_native(
                     F_SETFD => {
                         if let Some(entry) = native_virtual_kernel_fd_mut(
                             &mut virtual_kernel_fds,
-                            host_pid,
+                            NativeVirtualFdOwner::table(task.descriptor_table),
                             registers.rdi as i64,
                         ) {
                             entry.close_on_exec = registers.rdx & FD_CLOEXEC != 0;
@@ -10579,7 +10802,7 @@ fn supervise_native(
                     }
                     F_DUPFD | F_DUPFD_CLOEXEC => native_virtual_kernel_duplicate_at_least(
                         &mut virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdi as i64,
                         registers.rdx as i64,
                         registers.rsi == F_DUPFD_CLOEXEC,
@@ -10709,6 +10932,17 @@ fn supervise_native(
                             -22
                         } else {
                             task.limits[resource] = new_limit;
+                            if let Ok(caller_view) = processes.view(task.virtual_id) {
+                                for other in tasks.iter_mut().flatten() {
+                                    if other.tracing
+                                        && processes
+                                            .view(other.virtual_id)
+                                            .is_ok_and(|view| view.tgid == caller_view.tgid)
+                                    {
+                                        other.limits[resource] = new_limit;
+                                    }
+                                }
+                            }
                             0
                         }
                     } else {
@@ -12100,7 +12334,10 @@ fn supervise_native(
             Action::Mediate
                 if mode == 3
                     && syscall == SYS_WRITE
-                    && native_fd_contains(&task.cgroup_procs_fds, registers.rdi as usize)
+                    && native_fd_contains(
+                        &descriptor_tables[task.descriptor_table].cgroup_procs_fds,
+                        registers.rdi as usize,
+                    )
                     && registers.rsi != 0
                     && registers.rdx > 0
                     && registers.rdx <= 64 * 1024 =>
@@ -12195,9 +12432,12 @@ fn supervise_native(
                 }
             }
             Action::Mediate if mode == 3 && syscall == 138 => {
-                let virtual_path =
-                    native_virtual_kernel_fd(&virtual_kernel_fds, host_pid, registers.rdi as i64)
-                        .map(|entry| &entry.path[..entry.path_len]);
+                let virtual_path = native_virtual_kernel_fd(
+                    &virtual_kernel_fds,
+                    NativeVirtualFdOwner::table(task.descriptor_table),
+                    registers.rdi as i64,
+                )
+                .map(|entry| &entry.path[..entry.path_len]);
                 let mut target = [0u8; NATIVE_PATH_MAX];
                 let target_len = if virtual_path.is_none() {
                     native_fd_instance_target(host_pid, registers.rdi as usize, &mut target)
@@ -12276,9 +12516,14 @@ fn supervise_native(
             Action::Mediate
                 if mode == 3
                     && syscall == 3
-                    && native_fd_contains(&task.cgroup_procs_fds, registers.rdi as usize) =>
+                    && native_fd_contains(
+                        &descriptor_tables[task.descriptor_table].cgroup_procs_fds,
+                        registers.rdi as usize,
+                    ) =>
             {
-                native_fd_clear(&mut task.cgroup_procs_fds, registers.rdi as usize);
+                let table = &mut descriptor_tables[task.descriptor_table];
+                native_fd_clear(&mut table.cgroup_procs_fds, registers.rdi as usize);
+                native_fd_clear(&mut table.cloexec, registers.rdi as usize);
                 line(b"mediate surface=virtual-cgroup result=pending");
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
@@ -12339,9 +12584,14 @@ fn supervise_native(
                 }
             }
             Action::Mediate
-                if mode == 3 && syscall == 3 && registers.rdi as i64 == task.mountinfo_fd =>
+                if mode == 3
+                    && syscall == 3
+                    && registers.rdi as i64
+                        == descriptor_tables[task.descriptor_table].mountinfo_fd =>
             {
-                task.mountinfo_fd = -1;
+                let table = &mut descriptor_tables[task.descriptor_table];
+                table.mountinfo_fd = -1;
+                native_fd_clear(&mut table.cloexec, registers.rdi as usize);
                 line(b"mediate surface=virtual-mount-watch result=pending");
                 task.awaiting_exit = true;
                 if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
@@ -12504,7 +12754,7 @@ fn supervise_native(
                     && syscall == 233
                     && native_virtual_kernel_fd(
                         &virtual_kernel_fds,
-                        host_pid,
+                        NativeVirtualFdOwner::table(task.descriptor_table),
                         registers.rdx as i64,
                     )
                     .is_some()
@@ -12645,7 +12895,7 @@ fn supervise_native(
                         if snapshot.flags() & 0x2_0000_0000 != 0 {
                             let owned = native_virtual_kernel_fd(
                                 &virtual_kernel_fds,
-                                host_pid,
+                                NativeVirtualFdOwner::table(task.descriptor_table),
                                 snapshot.cgroup() as i64,
                             )
                             .is_some_and(|entry| {
@@ -12702,6 +12952,7 @@ fn supervise_native(
             Action::Mediate if native_arguments_allowed(syscall, &registers, mode) => {
                 if cgroup_procs_path {
                     task.pending_cgroup_procs_open = true;
+                    task.pending_open_cloexec = registers.rdx & O_CLOEXEC != 0;
                 }
                 if mode == 3 && matches!(syscall, 47 | 299) {
                     task.pending_recvmsg = registers.rsi as usize;
@@ -12813,6 +13064,7 @@ fn supervise_native(
                     )
                 {
                     task.pending_mountinfo_open = true;
+                    task.pending_open_cloexec = registers.rdx & O_CLOEXEC != 0;
                 }
                 if mode == 3 && syscall == 247 {
                     task.waitid_info = registers.rdx;
@@ -13048,6 +13300,163 @@ fn supervise_native(
         }
         tasks[task_index] = Some(task);
     }
+}
+
+/// For `PTRACE_EVENT_EXEC`, read the calling thread's former host TID via
+/// `PTRACE_GETEVENTMSG`. For every other stop, return `host_pid` unchanged.
+fn ptrace_exec_former_tid(host_pid: usize, status: i32) -> Result<usize, ()> {
+    let mut former_tid = host_pid;
+    if stopped(status)
+        && (status as usize) >> 16 == PTRACE_EVENT_EXEC
+        && ptrace(
+            PTRACE_GETEVENTMSG,
+            host_pid,
+            0,
+            &mut former_tid as *mut _ as usize,
+        ) < 0
+    {
+        return Err(());
+    }
+    Ok(former_tid)
+}
+
+/// Whether a live `vfork` child may still share the address space of `tgid`.
+/// A child whose creation stop arrived before its parent's event is not yet
+/// known to belong to any group, so it counts for every group.
+fn native_group_has_vfork_child(
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    pending_child_stops: &[usize; 16],
+    tgid: u32,
+) -> bool {
+    pending_child_stops.iter().any(|child| *child != 0)
+        || (tgid != 0
+            && tasks
+                .iter()
+                .flatten()
+                .any(|other| other.tracing && other.vfork_parent_tgid == tgid))
+}
+
+/// Whether `task` is a thread of `tgid` inside `execve` or `execveat`, past
+/// its path replay and waiting for the kernel's outcome.
+fn native_pending_exec_in_group(
+    task: &NativeSupervisorTask,
+    processes: &ProcessTable<128>,
+    tgid: u32,
+) -> bool {
+    task.tracing
+        && task.awaiting_exit
+        && matches!(task.syscall, 59 | 322)
+        && task.path_call.phase == native_path::Phase::Call
+        && processes
+            .view(task.virtual_id)
+            .is_ok_and(|view| view.tgid == tgid)
+}
+
+/// Whether a task other than the one in `slot` uses descriptor table `table`.
+fn native_table_shared(
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    slot: usize,
+    table: usize,
+) -> bool {
+    tasks.iter().enumerate().any(|(index, candidate)| {
+        index != slot
+            && candidate
+                .is_some_and(|candidate| candidate.tracing && candidate.descriptor_table == table)
+    })
+}
+
+/// Give a task a private copy of descriptor table `old`, as Linux does at a
+/// fork without `CLONE_FILES`, at exec from a shared table and at
+/// `close_range` with `CLOSE_RANGE_UNSHARE`. The copy keeps the tracked
+/// state, the socket references and the virtual kernel descriptors. Returns
+/// the new table, or why none could be made.
+fn native_unshare_descriptor_table(
+    old: usize,
+    descriptor_tables: &mut [NativeDescriptorTable; 128],
+    socket_objects: &mut [NativeSocketObject; NATIVE_SOCKET_OBJECT_LIMIT],
+    virtual_kernel_fds: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
+    next_generation: &mut u64,
+) -> Result<usize, &'static [u8]> {
+    let Some(table) = descriptor_tables.iter().position(|table| !table.in_use) else {
+        return Err(b"native descriptor table pool full");
+    };
+    descriptor_tables[table] = descriptor_tables[old];
+    native_socket_retain_table(&descriptor_tables[table], socket_objects)
+        .ok_or(b"native socket reference overflow".as_slice())?;
+    if !native_virtual_kernel_fork(
+        virtual_kernel_fds,
+        NativeVirtualFdOwner::table(old),
+        NativeVirtualFdOwner::table(table),
+    ) {
+        return Err(b"native virtual descriptor table full");
+    }
+    descriptor_tables[table].in_use = true;
+    descriptor_tables[table].generation = *next_generation;
+    *next_generation = next_generation
+        .checked_add(1)
+        .ok_or(b"native descriptor generation exhausted".as_slice())?;
+    descriptor_tables[table].mutation_owner = 0;
+    Ok(table)
+}
+
+/// Release a task's filesystem lease and descriptor-table mutation barrier.
+/// Returns false when the filesystem lease was lost.
+fn native_release_task_barriers(
+    slot: usize,
+    task: &mut NativeSupervisorTask,
+    filesystem_barrier: &mut ginux_fs_policy::namespace_commit::Barrier,
+    descriptor_tables: &mut [NativeDescriptorTable; 128],
+) -> bool {
+    if !filesystem_barrier.release(slot, task.host_pid, task.filesystem_lease) {
+        return false;
+    }
+    task.filesystem_lease = ginux_fs_policy::namespace_commit::Lease::None;
+    task.filesystem_wait = ginux_fs_policy::namespace_commit::Lease::None;
+    if task.descriptor_barrier != usize::MAX {
+        let barrier = task.descriptor_barrier;
+        if descriptor_tables[barrier].mutation_owner == task.host_pid {
+            descriptor_tables[barrier].mutation_owner = 0;
+        }
+        task.descriptor_barrier = usize::MAX;
+    }
+    true
+}
+
+/// Release what a task that never runs again still holds: its filesystem
+/// lease, its descriptor barrier, its deferred stop and, unless another task
+/// uses it, its descriptor table and virtual kernel descriptors. Returns false
+/// when the lease was lost.
+#[allow(clippy::too_many_arguments)]
+fn native_release_task(
+    slot: usize,
+    task: &mut NativeSupervisorTask,
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    deferred_stops: &mut [i32; 128],
+    filesystem_barrier: &mut ginux_fs_policy::namespace_commit::Barrier,
+    descriptor_tables: &mut [NativeDescriptorTable; 128],
+    socket_objects: &mut [NativeSocketObject; NATIVE_SOCKET_OBJECT_LIMIT],
+    virtual_kernel_fds: &mut [NativeVirtualKernelFd; NATIVE_VIRTUAL_KERNEL_FD_LIMIT],
+) -> bool {
+    if !native_release_task_barriers(slot, task, filesystem_barrier, descriptor_tables) {
+        return false;
+    }
+    // A stop deferred for this task must never be replayed: not on the dead
+    // task, and not on the next task in its slot.
+    deferred_stops[slot] = 0;
+    if !tasks.iter().enumerate().any(|(index, candidate)| {
+        index != slot
+            && candidate.is_some_and(|candidate| {
+                candidate.tracing && candidate.descriptor_table == task.descriptor_table
+            })
+    }) {
+        native_socket_release_table(&descriptor_tables[task.descriptor_table], socket_objects);
+        native_virtual_kernel_clear_owner(
+            virtual_kernel_fds,
+            NativeVirtualFdOwner::table(task.descriptor_table),
+        );
+        descriptor_tables[task.descriptor_table] = EMPTY_NATIVE_DESCRIPTOR_TABLE;
+    }
+    true
 }
 
 fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {

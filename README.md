@@ -578,7 +578,9 @@ memory and task limits). Workloads cannot map, discard, move or change
 permissions in this range. Parent and child remove their snapshots before
 returning to workload code. A pre-existing mapping is never overwritten;
 allocation errors propagate. Death during the private protocol fails the
-instance closed so a shared address space cannot retain a stale snapshot.
+instance closed so a shared address space cannot retain a stale snapshot,
+except when an exec in the same thread group succeeds with no `vfork` child
+that may share that address space (so the old address space is destroyed).
 Snapshot capture requires host `process_vm_readv`; it fails closed if the host
 cannot provide it.
 
