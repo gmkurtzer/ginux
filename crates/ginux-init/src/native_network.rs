@@ -16,7 +16,6 @@ const MAX_MESSAGES: usize = 16;
 const MAX_IOV: usize = 16;
 const MAX_CONTROL: usize = 4096;
 const MAX_SOCKADDR: usize = 128;
-pub const MAX_RECEIVED_RIGHTS: usize = 253;
 
 const SYS_SENDTO: u64 = 44;
 const SYS_SENDMSG: u64 = 46;
@@ -70,28 +69,154 @@ pub struct Buffer {
     used: usize,
 }
 
+/// The space each message of a recvmsg or recvmmsg has for control messages.
 #[derive(Clone, Copy)]
-pub struct ReceivedRights {
-    pub fds: [i32; MAX_RECEIVED_RIGHTS],
-    pub count: usize,
+pub struct ControlRoom([u64; MAX_MESSAGES]);
+
+impl ControlRoom {
+    pub fn of(pid: usize, address: u64, count: u64) -> Self {
+        let mut room = [0; MAX_MESSAGES];
+        let n = core::cmp::min(count as usize, MAX_MESSAGES);
+        let mut fields = [[0u8; 16]; MAX_MESSAGES];
+        let mut local = [[0usize; 2]; MAX_MESSAGES];
+        let mut remote = [[0usize; 2]; MAX_MESSAGES];
+        for i in 0..n {
+            local[i] = [fields[i].as_mut_ptr() as usize, 16];
+            remote[i] = [address.wrapping_add((i as u64) * 64 + 32) as usize, 16];
+        }
+        if n > 0 {
+            let read = unsafe {
+                syscall6(
+                    310,
+                    pid,
+                    local.as_ptr() as usize,
+                    n,
+                    remote.as_ptr() as usize,
+                    n,
+                    0,
+                )
+            };
+            let complete = if read > 0 {
+                core::cmp::min((read as usize) / 16, n)
+            } else {
+                0
+            };
+            for i in 0..complete {
+                if fields[i][..8] != [0; 8] {
+                    room[i] = u64::from_ne_bytes(fields[i][8..].try_into().unwrap_or([0; 8]));
+                }
+            }
+        }
+        Self(room)
+    }
+
+    /// Whether the kernel set `MSG_CTRUNC` on one of the first `count`
+    /// messages while leaving enough space for at least one descriptor control
+    /// message (`room - used >= ONE_DESCRIPTOR`), accounting for the 24-byte
+    /// `SCM_PIDFD` message `scm_recv_unix` writes after `scm_detach_fds`.
+    pub fn refused_rights(&self, pid: usize, address: u64, count: u64) -> bool {
+        const MSG_CTRUNC: u32 = 8;
+        const ONE_DESCRIPTOR: u64 = 16 + 4;
+        const PIDFD_CMSG_SPACE: u64 = 24;
+        let n = core::cmp::min(count as usize, MAX_MESSAGES);
+        // Read msg_control (8), msg_controllen (8), and msg_flags (4) together.
+        let mut meta_buf = [[0u8; 20]; MAX_MESSAGES];
+        let mut rooms = [0u64; MAX_MESSAGES];
+        let mut local = [[0usize; 2]; MAX_MESSAGES];
+        let mut remote = [[0usize; 2]; MAX_MESSAGES];
+        let mut check_count = 0usize;
+        for (i, &room) in self.0.iter().enumerate().take(n) {
+            if room >= ONE_DESCRIPTOR {
+                rooms[check_count] = room;
+                local[check_count] = [meta_buf[check_count].as_mut_ptr() as usize, 20];
+                remote[check_count] = [address.wrapping_add((i as u64) * 64 + 32) as usize, 20];
+                check_count += 1;
+            }
+        }
+        if check_count == 0 {
+            return false;
+        }
+        let read = unsafe {
+            syscall6(
+                310,
+                pid,
+                local.as_ptr() as usize,
+                check_count,
+                remote.as_ptr() as usize,
+                check_count,
+                0,
+            )
+        };
+        let complete = if read > 0 {
+            core::cmp::min((read as usize) / 20, check_count)
+        } else {
+            0
+        };
+        for (&room, meta) in rooms.iter().zip(meta_buf.iter()).take(complete) {
+            let flags = u32::from_ne_bytes(meta[16..20].try_into().unwrap_or([0; 4]));
+            if flags & MSG_CTRUNC == 0 {
+                continue;
+            }
+            let used = u64::from_ne_bytes(meta[8..16].try_into().unwrap_or([0; 8]));
+            if room.saturating_sub(used) >= ONE_DESCRIPTOR {
+                return true;
+            }
+            let control = u64::from_ne_bytes(meta[0..8].try_into().unwrap_or([0; 8]));
+            if control != 0
+                && used >= ONE_DESCRIPTOR
+                && room.saturating_sub(used.saturating_sub(PIDFD_CMSG_SPACE)) >= ONE_DESCRIPTOR
+                && control_contains_pidfd(pid, control, used)
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
-impl ReceivedRights {
-    const fn empty() -> Self {
-        Self {
-            fds: [-1; MAX_RECEIVED_RIGHTS],
-            count: 0,
-        }
+fn control_contains_pidfd(pid: usize, address: u64, used: u64) -> bool {
+    const SOL_SOCKET: i32 = 1;
+    const SCM_PIDFD: i32 = 4;
+    let len = core::cmp::min(used as usize, MAX_CONTROL);
+    if len < 16 {
+        return false;
     }
-
-    fn push(&mut self, fd: i32) -> Result<(), i64> {
-        if fd < 0 || self.count == self.fds.len() {
-            return Err(-7);
-        }
-        self.fds[self.count] = fd;
-        self.count += 1;
-        Ok(())
+    let mut bytes = [0u8; MAX_CONTROL];
+    let local = [bytes.as_mut_ptr() as usize, len];
+    let remote = [address as usize, len];
+    let read = unsafe {
+        syscall6(
+            310,
+            pid,
+            local.as_ptr() as usize,
+            1,
+            remote.as_ptr() as usize,
+            1,
+            0,
+        )
+    };
+    if read < 16 {
+        return false;
     }
+    let available = core::cmp::min(read as usize, len);
+    let mut offset = 0usize;
+    while offset + 16 <= available {
+        let cmsg_len = usize::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap_or([0; 8]));
+        if cmsg_len < 16 || offset.saturating_add(cmsg_len) > available {
+            break;
+        }
+        let level = i32::from_ne_bytes(bytes[offset + 8..offset + 12].try_into().unwrap_or([0; 4]));
+        let kind = i32::from_ne_bytes(bytes[offset + 12..offset + 16].try_into().unwrap_or([0; 4]));
+        if level == SOL_SOCKET && kind == SCM_PIDFD {
+            return true;
+        }
+        let aligned = (cmsg_len.saturating_add(7)) & !7;
+        if aligned == 0 {
+            break;
+        }
+        offset = offset.saturating_add(aligned);
+    }
+    false
 }
 
 impl Buffer {
@@ -579,82 +704,6 @@ pub fn sendmmsg_has_scm_rights(pid: usize, address: u64, count: u64) -> Result<b
         }
     }
     Ok(false)
-}
-
-pub fn recvmsg_scm_rights(pid: usize, address: u64) -> Result<ReceivedRights, i64> {
-    let mut rights = ReceivedRights::empty();
-    append_received_rights(pid, address, &mut rights)?;
-    Ok(rights)
-}
-
-pub fn recvmmsg_scm_rights(pid: usize, address: u64, count: u64) -> Result<ReceivedRights, i64> {
-    if count > MAX_MESSAGES as u64 {
-        return Err(-EINVAL);
-    }
-    let mut rights = ReceivedRights::empty();
-    for index in 0..count {
-        let offset = index.checked_mul(64).ok_or(-EINVAL)?;
-        let message = address.checked_add(offset).ok_or(-EINVAL)?;
-        append_received_rights(pid, message, &mut rights)?;
-    }
-    Ok(rights)
-}
-
-fn append_received_rights(
-    pid: usize,
-    address: u64,
-    rights: &mut ReceivedRights,
-) -> Result<(), i64> {
-    let mut buffer = Buffer::empty();
-    let header = buffer.copy_from_tracee(pid, address, 56, 8)?;
-    let control_pointer = buffer.read_u64(header + 32);
-    let control_length = buffer.read_u64(header + 40) as usize;
-    if control_length == 0 {
-        return Ok(());
-    }
-    if control_length > MAX_CONTROL {
-        return Err(-7);
-    }
-    let control = buffer.copy_from_tracee(pid, control_pointer, control_length, 8)?;
-    append_ancillary_rights(&buffer.bytes[control..control + control_length], rights)
-}
-
-fn append_ancillary_rights(control: &[u8], rights: &mut ReceivedRights) -> Result<(), i64> {
-    let mut offset = 0usize;
-    while offset < control.len() {
-        if control.len() - offset < 16 {
-            return Err(-EINVAL);
-        }
-        let length = u64::from_ne_bytes(
-            control[offset..offset + 8]
-                .try_into()
-                .map_err(|_| -EINVAL)?,
-        ) as usize;
-        if length < 16 || length > control.len() - offset {
-            return Err(-EINVAL);
-        }
-        let level = i32::from_ne_bytes(
-            control[offset + 8..offset + 12]
-                .try_into()
-                .map_err(|_| -EINVAL)?,
-        );
-        let kind = i32::from_ne_bytes(
-            control[offset + 12..offset + 16]
-                .try_into()
-                .map_err(|_| -EINVAL)?,
-        );
-        if level == 1 && kind == 1 {
-            let payload = &control[offset + 16..offset + length];
-            if !payload.len().is_multiple_of(4) {
-                return Err(-EINVAL);
-            }
-            for encoded in payload.as_chunks::<4>().0 {
-                rights.push(i32::from_ne_bytes(*encoded))?;
-            }
-        }
-        offset = offset.checked_add((length + 7) & !7).ok_or(-EINVAL)?;
-    }
-    Ok(())
 }
 
 fn ancillary_contains_scm_rights(control: &[u8]) -> Result<bool, i64> {

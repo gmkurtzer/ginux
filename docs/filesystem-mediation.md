@@ -112,3 +112,19 @@ snapshot-address budget are current implementation limits. A workload that
 deliberately keeps a read-side pathname syscall blocked can delay a namespace
 writer in that same instance; it cannot block a peer instance, and ordinary
 valid readers remain admissible to avoid FIFO deadlock.
+
+Native mode runs `recvmsg` and `recvmmsg` with the process's `RLIMIT_NOFILE`
+soft limit at zero when the receive could carry descriptors, so that Linux
+installs none passed with `SCM_RIGHTS`. This covers receives on `AF_UNIX`
+sockets and on sockets Ginux does not track, and receives on any socket while
+the descriptor table is shared, as it is between the threads of an ordinary
+multithreaded program. Two limitations are deliberate. First, while such a
+receive is in progress, the other threads of the process wait before any call
+that may read the limit, including calls that create a descriptor, a thread or a
+process, `poll` and `ppoll` with at least one entry, `sendmsg`, `sendmmsg`,
+`getrlimit` and `ioctl`. A blocking receive holds them for as long as it
+blocks, so a program whose receive completes only after such a call in another
+thread can stop making progress. The receive likewise waits for such calls
+already under way until they have read the limit. Second, a socket with
+`SO_PASSPIDFD` set gets `-EMFILE` in the pidfd control message instead of a
+pidfd.

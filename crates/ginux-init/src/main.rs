@@ -3477,8 +3477,11 @@ struct NativeSupervisorTask {
     pending_mountinfo_open: bool,
     mountinfo_fd: i64,
     pending_recvmsg: usize,
-    pending_recvmsg_count: u32,
-    scm_rights_cleanup: NativeScmRightsCleanup,
+    // Set while a recvmsg or recvmmsg of this task runs with the process's
+    // descriptor limit at zero (see native_descriptor_limit_set).
+    descriptorless_receive: Option<native_network::ControlRoom>,
+    // The call this task entered or waits to enter may read that limit.
+    may_read_limit: bool,
     pending_peercred: usize,
     // The result buffer of an admitted stat-family call whose owner is
     // translated at its exit (see native_rewrite_owner): a struct statx when
@@ -3527,16 +3530,6 @@ const fn native_restart_block_call(syscall: u64) -> bool {
 
 const SYS_RESTART_SYSCALL: u64 = 219;
 const ERESTART_RESTARTBLOCK: i64 = -516;
-
-#[derive(Clone, Copy)]
-struct NativeScmRightsCleanup {
-    active: bool,
-    fds: [i32; native_network::MAX_RECEIVED_RIGHTS],
-    count: usize,
-    current: usize,
-    rip: u64,
-    arguments: [u64; 6],
-}
 
 #[derive(Clone, Copy)]
 struct NativeReplaySignalMask {
@@ -3615,15 +3608,6 @@ fn native_replay_signal_finish(host_pid: usize, state: &mut NativeReplaySignalMa
     true
 }
 
-const EMPTY_SCM_RIGHTS_CLEANUP: NativeScmRightsCleanup = NativeScmRightsCleanup {
-    active: false,
-    fds: [-1; native_network::MAX_RECEIVED_RIGHTS],
-    count: 0,
-    current: 0,
-    rip: 0,
-    arguments: [0; 6],
-};
-
 #[derive(Clone, Copy)]
 struct NativeDescriptorTable {
     in_use: bool,
@@ -3653,13 +3637,16 @@ const EMPTY_NATIVE_DESCRIPTOR_TABLE: NativeDescriptorTable = NativeDescriptorTab
 };
 
 fn native_descriptor_barrier_syscall(syscall: u64, has_write_deny: bool) -> bool {
+    // recvmsg (47) and recvmmsg (299) are not barrier syscalls: descriptors
+    // are prevented by RLIMIT_NOFILE=0, and native_waits_for_limit orders
+    // limit readers across every descriptor table without freezing siblings
+    // doing read/write/futex.
     matches!(
         syscall,
         2 | 3
             | 16
             | 32
             | 33
-            | 47
             | 56
             | 57
             | 58
@@ -3672,13 +3659,160 @@ fn native_descriptor_barrier_syscall(syscall: u64, has_write_deny: bool) -> bool
             | 280
             | 292
             | 293
-            | 299
             | 316
             | 332
             | 435..=437
             | 439
             | 452
     ) || (has_write_deny && matches!(syscall, 77 | 190 | 199 | 285))
+}
+
+fn native_descriptor_limit(host_pid: usize, new: usize, old: usize) -> isize {
+    const SYS_PRLIMIT64: usize = 302;
+    const RLIMIT_NOFILE: usize = 7;
+    unsafe { syscall4(SYS_PRLIMIT64, host_pid, RLIMIT_NOFILE, new, old) }
+}
+
+/// Set the descriptor limit (soft, hard) of the process of `host_pid`; one
+/// that is gone needs none.
+///
+/// A recvmsg or recvmmsg runs with a soft limit of zero. Linux then installs
+/// none of the descriptors a message carries and drops them with
+/// `MSG_CTRUNC`, as for any receiver that is out of descriptors. Nothing in
+/// the program's memory, which its threads may change and the kernel itself
+/// writes during the call, can take part in that decision.
+///
+/// The limit belongs to the process, so no other thread of it may read it
+/// meanwhile. The mutation barrier holds the threads that share the receiver's
+/// descriptor table, as for every call that changes the table. For the others,
+/// and for calls that are on their way already, see `native_waits_for_limit`.
+fn native_descriptor_limit_set(host_pid: usize, limit: [u64; 2]) -> bool {
+    let result = native_descriptor_limit(host_pid, limit.as_ptr() as usize, 0);
+    result == 0 || result == -ESRCH as isize
+}
+
+/// Whether a call may read the descriptor limit: it makes a descriptor or a
+/// process, or is poll or ppoll, which compare their count with it. Every
+/// admitted call that is not listed here is taken to read it.
+fn native_may_read_descriptor_limit(syscall: u64, second: u64) -> bool {
+    !matches!(
+        (syscall, second as u32),
+        // F_DUPFD and F_DUPFD_CLOEXEC are the fcntl commands that make one, and
+        // a poll without entries, a sleep, is within every limit.
+        (72, 1..=1029 | 1031..) | (7 | 271, 0)
+            // Files, memory, signals, connect, sendto, receive, setsockopt.
+            // sendmsg (46) and sendmmsg (307) are excluded because AF_UNIX
+            // SCM_RIGHTS checks too_many_unix_fds() against RLIMIT_NOFILE.
+            | (0 | 1 | 3..=6 | 8..=15 | 17..=21 | 23..=28 | 35 | 39 | 42 | 44 | 45 | 47..=52 | 54, _)
+            // execve (ends sibling receives; PTRACE_EVENT_EXEC restores the
+            // limit), exit, wait, paths, identity (97 getrlimit excluded).
+            | (59..=63 | 73..=84 | 86..=96 | 98..=100 | 102..=117 | 119..=128 | 133 | 135, _)
+            | (137 | 138 | 140 | 141 | 153 | 157 | 158 | 162 | 165 | 166 | 169 | 186, _)
+            // Attributes, futex, clocks, epoll, waitid, inotify, *at paths.
+            | (188..=202 | 217 | 218 | 228..=234 | 247 | 254 | 255 | 258..=270 | 273, _)
+            // epoll_pwait, fallocate, timerfd, recvmmsg, prlimit64.
+            | (280 | 281 | 285..=287 | 299 | 302 | 306 | 318 | 332 | 334 | 424, _)
+            // close_range, faccessat2, epoll_pwait2, fchmodat2.
+            | (436 | 439 | 441 | 452, _)
+    )
+}
+
+/// Whether `other` is another live thread of the task's process.
+fn native_sibling_thread(
+    processes: &ProcessTable<128>,
+    task: &NativeSupervisorTask,
+    other: &NativeSupervisorTask,
+) -> bool {
+    other.tracing
+        && other.host_pid != task.host_pid
+        && native_task_process(processes, other.virtual_id)
+            == native_task_process(processes, task.virtual_id)
+}
+
+/// Whether this task's call must wait for another thread of its process: a
+/// receive for calls that may not have read the descriptor limit yet, and a
+/// call that may read it for receives.
+fn native_waits_for_limit(
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    processes: &ProcessTable<128>,
+    task: &NativeSupervisorTask,
+) -> bool {
+    use ginux_fs_policy::namespace_commit::Lease;
+    use native_clone::Phase;
+    let receives = task.descriptorless_receive.is_some();
+    // A call that holds the barrier or a lease has begun: receives wait for it.
+    let waits = task.may_read_limit
+        && task.descriptor_barrier == usize::MAX
+        && task.filesystem_lease == Lease::None;
+    (receives || waits)
+        && tasks.iter().flatten().any(|other| {
+            if !receives {
+                return other.descriptorless_receive.is_some()
+                    && native_sibling_thread(processes, task, other);
+            }
+            // Such calls read the limit before they sleep for an event, so a
+            // thread that sleeps or is back in a stop has read it. With an
+            // override the call does not run, or it has made its child.
+            let clones = matches!(other.clone_call.phase, Phase::Map | Phase::Call);
+            other.may_read_limit
+                && !other.override_exit
+                && (clones || other.awaiting_exit)
+                && native_sibling_thread(processes, task, other)
+                && (clones || native_task_runs(other.host_pid))
+        })
+}
+
+/// Give a process its descriptor limit back, unless another thread receives.
+fn native_descriptor_limit_restore(
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    processes: &ProcessTable<128>,
+    task: &NativeSupervisorTask,
+    limit: [u64; 2],
+) -> bool {
+    let sibling = |other: &&NativeSupervisorTask| native_sibling_thread(processes, task, other);
+    let others = || tasks.iter().flatten();
+    // A task that has ended cannot name its process any more; another can.
+    others().any(|other| other.descriptorless_receive.is_some() && sibling(&other))
+        || core::iter::once(task)
+            .chain(others().filter(sibling))
+            .map(|task| native_descriptor_limit(task.host_pid, limit.as_ptr() as usize, 0))
+            .find(|result| *result != -ESRCH as isize)
+            .is_none_or(|result| result == 0)
+}
+
+/// Let a moment pass for calls that a receive waits for. A child event, whose
+/// SIGCHLD the supervisor keeps blocked, ends it at once.
+fn native_limit_pause(tries: u32) {
+    const SYS_RT_SIGTIMEDWAIT: usize = 128;
+    const SYS_SCHED_YIELD: usize = 24;
+    let (signals, time) = (1u64 << (SIGCHLD - 1), [0u64, 1_000_000]);
+    let (signals, time) = (&signals as *const _ as usize, time.as_ptr() as usize);
+    let _ = unsafe {
+        if tries < 64 {
+            syscall0(SYS_SCHED_YIELD)
+        } else {
+            syscall4(SYS_RT_SIGTIMEDWAIT, signals, 0, time, 8)
+        }
+    };
+}
+
+/// Whether a thread is running or in a short wait such as a page fault, and
+/// not asleep, stopped or gone. Fails closed (returns true) if `/proc` cannot
+/// be read so a receive does not lower the limit under an unreadable sibling.
+fn native_task_runs(host_pid: usize) -> bool {
+    let mut stat = [0u8; 64];
+    let Some(length) = native_host_proc_read(host_pid, b"stat", &mut stat) else {
+        return true;
+    };
+    // The state follows the name, which may contain anything.
+    let Some(state) = stat[..length]
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .and_then(|end| stat[..length].get(end + 2))
+    else {
+        return true;
+    };
+    matches!(state, b'R' | b'D')
 }
 
 #[derive(Clone, Copy)]
@@ -5943,7 +6077,8 @@ fn supervise_native(
     // Ginux itself. The tracee was forked before this point, so blocking
     // SIGINT here affects only the supervisor; instance tasks retain normal
     // terminal interrupt semantics.
-    let interrupt_mask = (1u64 << (SIGINT - 1)) | (1u64 << (SIGTSTP - 1));
+    // SIGCHLD stays pending for native_limit_pause.
+    let interrupt_mask = (1u64 << (SIGINT - 1)) | (1u64 << (SIGTSTP - 1)) | (1u64 << (SIGCHLD - 1));
     if unsafe {
         syscall4(
             SYS_RT_SIGPROCMASK,
@@ -6172,6 +6307,13 @@ fn supervise_native(
     let mut next_descriptor_generation = 2u64;
     let mut next_path_snapshot_slot = 1usize;
     let mut deferred_stops = [0i32; 128];
+    // prlimit64 is answered by Ginux, so this is the limit of every process
+    // in mode 3 (only mode-3 receives lower and restore RLIMIT_NOFILE).
+    let mut descriptor_limit = [0u64; 2];
+    if mode == 3 && native_descriptor_limit(pid, 0, descriptor_limit.as_mut_ptr() as usize) != 0 {
+        native_fail(instance, pid, b"native descriptor limit read failed");
+    }
+    let mut limit_tries = 0u32;
     let mut filesystem_barrier = ginux_fs_policy::namespace_commit::Barrier::new();
     tasks[0] = Some(NativeSupervisorTask {
         host_pid: pid,
@@ -6213,8 +6355,8 @@ fn supervise_native(
         pending_mountinfo_open: false,
         mountinfo_fd: -1,
         pending_recvmsg: 0,
-        pending_recvmsg_count: 0,
-        scm_rights_cleanup: EMPTY_SCM_RIGHTS_CLEANUP,
+        descriptorless_receive: None,
+        may_read_limit: false,
         pending_peercred: 0,
         pending_stat: 0,
         pending_statx: false,
@@ -6247,40 +6389,56 @@ fn supervise_native(
         if audit_locked.get() || suppress_audit_record.get() {
             write_all(b" result=killed-in-stop\n");
         }
-        let deferred_ready = |slot: usize, status: &i32| {
-            if *status == 0 {
-                return false;
+        let mut ready_deferred = None;
+        let mut held_receive = false;
+        for (slot, deferred_status) in deferred_stops.iter().enumerate() {
+            if *deferred_status == 0 {
+                continue;
             }
-            tasks[slot].is_some_and(|candidate| {
+            if let Some(candidate) = tasks[slot].as_ref() {
                 let owner = descriptor_tables[candidate.descriptor_table].mutation_owner;
-                (owner == 0 || owner == candidate.host_pid)
+                let waits_limit = native_waits_for_limit(&tasks, &processes, candidate);
+                if waits_limit && candidate.descriptorless_receive.is_some() {
+                    held_receive = true;
+                }
+                if (owner == 0 || owner == candidate.host_pid)
+                    && !waits_limit
                     && filesystem_barrier.can_acquire(
                         slot,
                         candidate.host_pid,
                         candidate.filesystem_wait,
                     )
-            })
-        };
-        let ready_deferred = deferred_stops
-            .iter()
-            .enumerate()
-            .position(|(slot, status)| deferred_ready(slot, status));
+                {
+                    ready_deferred = Some(slot);
+                    break;
+                }
+            }
+        }
         let waited = if let Some(slot) = ready_deferred {
             status = deferred_stops[slot];
             deferred_stops[slot] = 0;
             tasks[slot].map_or(0, |candidate| candidate.host_pid as isize)
         } else {
+            // Nothing reports that a call has read the descriptor limit.
+            const WNOHANG: usize = 1;
             status = 0;
-            unsafe {
+            let waited = unsafe {
                 syscall4(
                     SYS_WAIT4,
                     (-1isize) as usize,
                     &mut status as *mut _ as usize,
-                    0,
+                    if held_receive { WNOHANG } else { 0 },
                     0,
                 )
+            };
+            if waited == 0 && held_receive {
+                native_limit_pause(limit_tries);
+                limit_tries = limit_tries.saturating_add(1);
+                continue;
             }
+            waited
         };
+        limit_tries = 0;
         if waited <= 0 {
             native_fail(instance, pid, b"native wait-any failed");
         }
@@ -6321,6 +6479,10 @@ fn supervise_native(
             if owner != 0 && owner != task.host_pid {
                 if deferred_stops[task_index] != 0 {
                     native_fail(instance, pid, b"native descriptor stop already deferred");
+                }
+                // Its last call is over, and the next one is not known yet.
+                if let Some(stored) = tasks[task_index].as_mut() {
+                    stored.may_read_limit = false;
                 }
                 deferred_stops[task_index] = status;
                 continue;
@@ -6392,6 +6554,13 @@ fn supervise_native(
                     descriptor_tables[barrier].mutation_owner = 0;
                 }
                 task.descriptor_barrier = usize::MAX;
+            }
+            // So does a receive that the exec of a thread with its own
+            // descriptor table ended; the process goes on.
+            if task.descriptorless_receive.take().is_some()
+                && !native_descriptor_limit_restore(&tasks, &processes, &task, descriptor_limit)
+            {
+                native_fail(instance, pid, b"native descriptor limit restore failed");
             }
             // A stop deferred for this task must never be replayed: not on
             // the dead task, and not on the next task in its slot.
@@ -6465,10 +6634,6 @@ fn supervise_native(
         let signal = ((status >> 8) & 0xff) as u8;
         let event = ((status as usize) >> 16) & 0xffff;
         let seccomp_entry = event == PTRACE_EVENT_SECCOMP;
-        if task.scm_rights_cleanup.active && !seccomp_entry && !(event == 0 && signal == (5 | 0x80))
-        {
-            native_fail(instance, pid, b"native SCM_RIGHTS cleanup interrupted");
-        }
         if matches!(
             event,
             PTRACE_EVENT_FORK | PTRACE_EVENT_VFORK | PTRACE_EVENT_CLONE
@@ -6609,8 +6774,8 @@ fn supervise_native(
                 pending_mountinfo_open: false,
                 mountinfo_fd: task.mountinfo_fd,
                 pending_recvmsg: 0,
-                pending_recvmsg_count: 0,
-                scm_rights_cleanup: EMPTY_SCM_RIGHTS_CLEANUP,
+                descriptorless_receive: None,
+                may_read_limit: false,
                 pending_peercred: 0,
                 pending_stat: 0,
                 pending_statx: false,
@@ -6755,6 +6920,21 @@ fn supervise_native(
                     descriptor_tables[old_table].mutation_owner = 0;
                 }
                 task.descriptor_barrier = usize::MAX;
+            }
+            // The exec has ended the receives of the other threads, also one of
+            // the main thread, whose place this task has taken. Clear any stale
+            // pending receive/stat state and deferred stop left in this slot.
+            task.pending_recvmsg = 0;
+            task.pending_peercred = 0;
+            task.pending_stat = 0;
+            task.pending_statx = false;
+            task.descriptorless_receive = None;
+            task.may_read_limit = false;
+            task.filesystem_wait = ginux_fs_policy::namespace_commit::Lease::None;
+            task.restart_block = None;
+            deferred_stops[task_index] = 0;
+            if mode == 3 && !native_descriptor_limit_set(host_pid, descriptor_limit) {
+                native_fail(instance, pid, b"native descriptor limit restore failed");
             }
             tasks[task_index] = Some(task);
             if ptrace(PTRACE_CONT, host_pid, 0, 0) < 0 {
@@ -6940,34 +7120,6 @@ fn supervise_native(
             None
         };
 
-        if task.scm_rights_cleanup.active && seccomp_entry {
-            let cleanup = task.scm_rights_cleanup;
-            let registers = entry_registers.unwrap_or_else(|| {
-                native_fail(
-                    instance,
-                    pid,
-                    b"native SCM_RIGHTS cleanup registers missing",
-                )
-            });
-            if entry_syscall != Some(SYS_CLOSE)
-                || registers.rdi as u32 as i32 != cleanup.fds[cleanup.current]
-                || registers.rip != cleanup.rip
-            {
-                native_fail(instance, pid, b"native SCM_RIGHTS cleanup entry mismatch");
-            }
-            task.awaiting_exit = true;
-            tasks[task_index] = Some(task);
-            if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
-                native_killed_or_fail(
-                    instance,
-                    pid,
-                    host_pid,
-                    b"native SCM_RIGHTS cleanup resume failed",
-                );
-            }
-            continue;
-        }
-
         if task.initial_exec_pending && entry_syscall == Some(59) {
             let mut listener = -1isize;
             if !direct_yield {
@@ -7113,6 +7265,51 @@ fn supervise_native(
             && native_path::has_snapshot(registers.orig_rax);
         if seccomp_entry && !starts_path_snapshot {
             let syscall = registers.orig_rax;
+            if mode == 3 {
+                // A restarted call counts as the one it continues: poll compares
+                // its count with the limit again, a sleep does not.
+                let continued = restart_block.filter(|_| syscall == SYS_RESTART_SYSCALL);
+                task.may_read_limit = native_may_read_descriptor_limit(
+                    continued.map_or(syscall, |block| block.syscall),
+                    registers.rsi,
+                );
+                if matches!(syscall, 47 | 299) {
+                    let family = native_socket_family(
+                        &descriptor_tables[task.descriptor_table],
+                        &socket_objects,
+                        registers.rdi,
+                    );
+                    let shared_table = tasks.iter().enumerate().any(|(slot, candidate)| {
+                        slot != task_index
+                            && candidate.is_some_and(|candidate| {
+                                candidate.tracing
+                                    && candidate.descriptor_table == task.descriptor_table
+                            })
+                    });
+                    // Only AF_UNIX sockets can carry SCM_RIGHTS. Untracked
+                    // descriptors fail closed, and a shared descriptor table
+                    // also fails closed so a CLONE_FILES sibling cannot dup2
+                    // an AF_UNIX socket over a non-AF_UNIX descriptor mid-call.
+                    let may_carry_rights = match family {
+                        Some(1) | None => true,
+                        Some(_) => shared_table,
+                    };
+                    if may_carry_rights {
+                        let count = if syscall == 47 { 1 } else { registers.rdx };
+                        let room = native_network::ControlRoom::of(host_pid, registers.rsi, count);
+                        task.descriptorless_receive = Some(room);
+                    }
+                }
+                if native_waits_for_limit(&tasks, &processes, &task) {
+                    if deferred_stops[task_index] != 0 {
+                        native_fail(instance, pid, b"native limit stop already deferred");
+                    }
+                    deferred_stops[task_index] = status;
+                    task.restart_block = restart_block;
+                    tasks[task_index] = Some(task);
+                    continue;
+                }
+            }
             let requested_filesystem_lease = if task.filesystem_wait.is_waiting() {
                 task.filesystem_wait
             } else {
@@ -7299,61 +7496,6 @@ fn supervise_native(
                     pid,
                     host_pid,
                     b"native child phase synchronization failed",
-                );
-            }
-            continue;
-        }
-
-        if !seccomp_entry && task.awaiting_exit && task.scm_rights_cleanup.active {
-            let cleanup = &mut task.scm_rights_cleanup;
-            cleanup.current += 1;
-            if cleanup.current < cleanup.count {
-                native_scm_rights_cleanup_replay(cleanup, &mut registers);
-                task.awaiting_exit = false;
-                tasks[task_index] = Some(task);
-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                    || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
-                {
-                    native_fail(
-                        instance,
-                        pid,
-                        b"native SCM_RIGHTS cleanup continuation failed",
-                    );
-                }
-                continue;
-            }
-            registers.rip = cleanup.rip;
-            registers.rax = (-EPERM) as u64;
-            registers.orig_rax = task.syscall;
-            [
-                registers.rdi,
-                registers.rsi,
-                registers.rdx,
-                registers.r10,
-                registers.r8,
-                registers.r9,
-            ] = cleanup.arguments;
-            task.scm_rights_cleanup = EMPTY_SCM_RIGHTS_CLEANUP;
-            task.awaiting_exit = false;
-            task.override_exit = false;
-            if !native_replay_signal_finish(host_pid, &mut task.replay_signal_mask) {
-                native_fail(instance, pid, b"native SCM_RIGHTS mask restore failed");
-            }
-            if task.descriptor_barrier == usize::MAX
-                || descriptor_tables[task.descriptor_barrier].mutation_owner != task.host_pid
-            {
-                native_fail(instance, pid, b"native SCM_RIGHTS cleanup barrier lost");
-            }
-            descriptor_tables[task.descriptor_barrier].mutation_owner = 0;
-            task.descriptor_barrier = usize::MAX;
-            tasks[task_index] = Some(task);
-            if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
-            {
-                native_fail(
-                    instance,
-                    pid,
-                    b"native SCM_RIGHTS cleanup completion failed",
                 );
             }
             continue;
@@ -8028,64 +8170,13 @@ fn supervise_native(
                 }
                 task.pending_cgroup_procs_open = false;
             }
+            let room = task.descriptorless_receive.take();
+            if room.is_some()
+                && !native_descriptor_limit_restore(&tasks, &processes, &task, descriptor_limit)
+            {
+                native_fail(instance, pid, b"native descriptor limit restore failed");
+            }
             if task.pending_recvmsg != 0 {
-                if registers.rax as i64 >= 0 {
-                    let received = if task.syscall == 47 {
-                        native_network::recvmsg_scm_rights(host_pid, task.pending_recvmsg as u64)
-                    } else if task.syscall == 299
-                        && registers.rax <= u64::from(task.pending_recvmsg_count)
-                    {
-                        native_network::recvmmsg_scm_rights(
-                            host_pid,
-                            task.pending_recvmsg as u64,
-                            registers.rax,
-                        )
-                    } else {
-                        Err(-EINVAL)
-                    }
-                    .unwrap_or_else(|_| {
-                        native_fail(instance, pid, b"native SCM_RIGHTS result invalid")
-                    });
-                    if received.count != 0 {
-                        task.pending_recvmsg = 0;
-                        task.pending_recvmsg_count = 0;
-                        task.scm_rights_cleanup = NativeScmRightsCleanup {
-                            active: true,
-                            fds: received.fds,
-                            count: received.count,
-                            current: 0,
-                            rip: registers.rip,
-                            arguments: [
-                                registers.rdi,
-                                registers.rsi,
-                                registers.rdx,
-                                registers.r10,
-                                registers.r8,
-                                registers.r9,
-                            ],
-                        };
-                        if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
-                            native_fail(instance, pid, b"native SCM_RIGHTS mask block failed");
-                        }
-                        write_all(b"GINUX_NETWORK_AUDIT: action=deny-scm-rights direction=receive descriptors=");
-                        write_u64(received.count as u64);
-                        write_all(b" result=-1\n");
-                        native_scm_rights_cleanup_replay(&task.scm_rights_cleanup, &mut registers);
-                        task.awaiting_exit = false;
-                        tasks[task_index] = Some(task);
-                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-                            || ptrace(PTRACE_CONT, host_pid, 0, 0) < 0
-                        {
-                            native_killed_or_fail(
-                                instance,
-                                pid,
-                                host_pid,
-                                b"native SCM_RIGHTS cleanup start failed",
-                            );
-                        }
-                        continue;
-                    }
-                }
                 if registers.rax as i64 >= 0 {
                     let socket = native_socket_object_index(table, registers.rdi)
                         .and_then(|object| socket_objects.get_mut(object))
@@ -8122,8 +8213,23 @@ fn supervise_native(
                         b"native recvmsg credential translation failed",
                     );
                 }
+                // The program may have written over what this reads. That changes
+                // only the answer: no descriptor was installed.
+                let messages = if task.syscall == 47 { 1 } else { registers.rax };
+                if registers.rax as i64 >= 0
+                    && room.is_some_and(|room| {
+                        room.refused_rights(host_pid, task.pending_recvmsg as u64, messages)
+                    })
+                {
+                    line(
+                        b"GINUX_NETWORK_AUDIT: action=deny-scm-rights direction=receive result=-1",
+                    );
+                    registers.rax = (-EPERM) as u64;
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
+                        native_fail(instance, pid, b"native SCM_RIGHTS refusal failed");
+                    }
+                }
                 task.pending_recvmsg = 0;
-                task.pending_recvmsg_count = 0;
             }
             if task.pending_peercred != 0 {
                 if registers.rax as i64 == 0
@@ -12757,11 +12863,11 @@ fn supervise_native(
                 }
                 if mode == 3 && matches!(syscall, 47 | 299) {
                     task.pending_recvmsg = registers.rsi as usize;
-                    task.pending_recvmsg_count = if syscall == 47 {
-                        1
-                    } else {
-                        registers.rdx as u32
-                    };
+                    if task.descriptorless_receive.is_some()
+                        && !native_descriptor_limit_set(host_pid, [0, descriptor_limit[1]])
+                    {
+                        native_fail(instance, pid, b"native descriptor limit failed");
+                    }
                 }
                 if mode == 3 && syscall == 55 && registers.rsi == 1 && registers.rdx == 17 {
                     task.pending_peercred = registers.r10 as usize;
@@ -13711,18 +13817,6 @@ fn native_socket_close_range(
             }
         }
     }
-}
-
-fn native_scm_rights_cleanup_replay(cleanup: &NativeScmRightsCleanup, regs: &mut UserRegs) {
-    regs.orig_rax = SYS_CLOSE;
-    regs.rax = SYS_CLOSE;
-    regs.rdi = cleanup.fds[cleanup.current] as u32 as u64;
-    regs.rsi = 0;
-    regs.rdx = 0;
-    regs.r10 = 0;
-    regs.r8 = 0;
-    regs.r9 = 0;
-    regs.rip = cleanup.rip - 2;
 }
 
 fn native_bind_socket_source(pid: usize, fd: i64, source: [u8; 4]) -> bool {
