@@ -128,11 +128,14 @@ can read, mutate, disclose, or reconnect host or peer filesystem authority.
 - [x] Exact-head workflow run 45923555245 passed `changes`,
       `launch-integration`, and `static-and-unit` at `90714388`, including the
       complete privileged native-supervision and filesystem commit schedule.
+- [x] Pull request #349 merged as `02b64862`; its exact post-merge workflow
+      run 45927173867 passed, and GitHub closed issue #290.
+- [x] Human explicitly accepted the complete Gate 53 scope and confirmed that
+      it must cover all of issue #290 on 2026-12-04.
 
 ## Remaining work
 
-- [ ] Stop for human security review. Do not merge, close issue #290, or move
-      this gate to `gates-done` before explicit acceptance.
+- None. Gate 53 is accepted and closed.
 
 ## Acceptance criteria
 
@@ -331,6 +334,8 @@ can read, mutate, disclose, or reconnect host or peer filesystem authority.
   seconds, `launch-integration` in 1 minute 21 seconds, and `static-and-unit`
   in 3 minutes 31 seconds. This includes the complete privileged
   native-supervision suite unavailable locally.
+- Pull request #349 merged as `02b64862`; exact-merge workflow run 45927173867
+  completed successfully, and issue #290 is closed.
 
 ## Decisions and limitations
 
@@ -401,3 +406,8 @@ Draft pull request https://github.com/gmkurtzer/ginux/pull/349 was opened agains
 `main` from the dedicated branch on 2026-11-26. Gate 53 is technically passed
 and the pull request resolves issue #290 with `Closes #290`; it remains pending
 the final docs-only checkpoint CI and explicit human security acceptance.
+
+Pull request #349 subsequently merged as `02b64862`, its exact post-merge CI
+passed, and GitHub closed issue #290. On 2026-12-04 the human explicitly
+accepted Gate 53 and reiterated that it covers all of issue #290. The gate is
+therefore accepted and closed in `hdae/gates-done`.
