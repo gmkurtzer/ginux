@@ -23,7 +23,7 @@ static int never[2];
 static char unread;
 static char stacks[THREADS][4096] __attribute__((aligned(16)));
 /* Shared by the racing processes. */
-static struct { int racing, raced, alive, most; } *shared;
+static struct { int racing, raced, alive, most, cloning; } *shared;
 
 static void report(const char *name, long value)
 {
@@ -161,11 +161,57 @@ static void race(void)
     report("race-most", shared->most);
 }
 
-/* With an argument only the race runs. */
+/* Creates threads that end at once, with clone and clone3 in turn. They never
+ * use the stack they share. */
+__attribute__((noreturn)) static void cloner(void)
+{
+    static int alive;
+    const word flags = 0x250f00; /* a pthread-like thread, CLONE_CHILD_CLEARTID */
+    word arguments[8] = {flags, 0, (word)&alive, 0, 0, 0, 0, 0};
+    for (int round = 0;; ++round) {
+        long result;
+        register word r10 __asm__("r10") = (word)&alive;
+        __atomic_store_n(&alive, 1, __ATOMIC_RELEASE);
+        __asm__ volatile("syscall\n"
+                         "test %%rax, %%rax\n"
+                         "jnz 1f\n"
+                         "mov $60, %%eax\n"
+                         "xor %%edi, %%edi\n"
+                         "syscall\n"
+                         "1:\n"
+                         : "=a"(result)
+                         : "a"((long)(round & 1 ? CLONE3 : CLONE)),
+                           "D"(round & 1 ? (word)arguments : flags),
+                           "S"(round & 1 ? sizeof arguments : 0), "d"(0L), "r"(r10)
+                         : "rcx", "r11", "memory");
+        if (result < 0) { report("cloner-error", result); block(); }
+        __atomic_fetch_add(&shared->cloning, 1, __ATOMIC_ACQ_REL);
+        while (__atomic_load_n(&alive, __ATOMIC_ACQUIRE)) CALL(YIELD, 0, 0, 0);
+    }
+}
+
+/* Forks into the last process place while other processes create threads,
+ * which need no process place: no fork may be refused. */
+static void fork_among_threads(void)
+{
+    int refused = 0;
+    shared = (void *)call6(MMAP, 0, 4096, 3, 0x21, (word)-1, 0);
+    for (int at = 0; at < RACERS; ++at)
+        if (CALL(FORK, 0, 0, 0) == 0) cloner();
+    while (__atomic_load_n(&shared->cloning, __ATOMIC_ACQUIRE) < 2 * RACERS) CALL(YIELD, 0, 0, 0);
+    int before = __atomic_load_n(&shared->cloning, __ATOMIC_ACQUIRE);
+    for (int round = 0; round < ROUNDS; ++round)
+        if (finished(CALL(FORK, 0, 0, 0)) < 0) ++refused;
+    report("threads-meanwhile", __atomic_load_n(&shared->cloning, __ATOMIC_ACQUIRE) > before);
+    report("forks-refused", refused);
+}
+
+/* With one argument only the race runs, with two only the forks among threads. */
 __attribute__((used)) int limits_main(long arguments)
 {
     report("pipe", CALL(PIPE2, never, 0, 0));
-    if (arguments > 1) race();
+    if (arguments > 2) fork_among_threads();
+    else if (arguments > 1) race();
     else steps();
     report("done", 1);
     return 0;

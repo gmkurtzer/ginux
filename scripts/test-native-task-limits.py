@@ -23,6 +23,9 @@ CASES = (
     ("limited", "[]", (6, 9), LIMITED),
     ("default", "[]", None, DEFAULT),
     ("race", '["race"]', (6, 64), {"race-most": 1, "done": 1}),
+    # The first process and four that create threads leave one process place.
+    ("fork-among-threads", '["fork", "threads"]', (6, 64),
+     {"threads-meanwhile": 1, "forks-refused": 0, "done": 1}),
 )
 
 
