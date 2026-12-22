@@ -108,7 +108,11 @@ native/selective/paranoid comparison is documented in
 
 Filesystem and device sections use consistent `read`, `write`, and `create`
 lists. A filesystem `deny` entry recursively blocks mutation below that path,
-including link-based bypasses. Device `create = []` prevents character and
+including link-based bypasses. Every `ioctl` except a known query is judged as
+a write to its descriptor's file, because requests such as `FS_IOC_SETFLAGS`
+change a file opened read-only. `FIDEDUPERANGE`, which names its target files in
+its argument, is refused whenever the list is not empty. Binding an `AF_UNIX` socket to a path is judged
+as creating that path. Device `create = []` prevents character and
 block device creation while ordinary FIFO creation remains governed by the
 filesystem and syscall rules.
 

@@ -2863,6 +2863,85 @@ long native_fixture_main(const word *stack)
                      call3(59, (word)"/usr/bin/bash", (word)exec_argv, (word)exec_env));
         return 0;
     }
+    case '?': {
+        /* scripts/test-native-supervision.py denies writes below /denied.
+         * Inode ioctls change the file of a read-only descriptor, and an
+         * AF_UNIX bind creates a name; both are refused there, also through
+         * a socketpair end or a relative path. Queries, descriptors no deny
+         * entry can cover and other files still reach the kernel. */
+        struct unix_address { unsigned short family; char path[108]; };
+        static const struct unix_address direct = {1, "/denied/socket"},
+                                         pair_path = {1, "/denied/pair"},
+                                         link_path = {1, "/tmp/denied-link/linked"},
+                                         relative = {1, "relative"},
+                                         allowed_path = {1, "/tmp/socket"},
+                                         allowed_pair = {1, "/tmp/pair"};
+        unsigned fsx[7] = {0x80 /* FS_XFLAG_NODUMP */};
+        int nodump = 0x40 /* FS_NODUMP_FL */, flags = 0, fds[2] = {-1, -1};
+        long denied = call3(2, (word)"/denied/file", 0, 0);
+        long allowed = call3(2, (word)"/tmp/flags", 0x42 /* O_RDWR|O_CREAT */, 0600);
+        print_result("GINUX_FIXTURE: denied-setflags=",
+                     call3(16, denied, 0x40086602 /* FS_IOC_SETFLAGS */, (word)&nodump));
+        print_result("GINUX_FIXTURE: denied-setflags-high-bits=",
+                     call3(16, denied, 0x140086602, (word)&nodump));
+        print_result("GINUX_FIXTURE: denied-fssetxattr=",
+                     call3(16, denied, 0x401c5820 /* FS_IOC_FSSETXATTR */, (word)fsx));
+        print_result("GINUX_FIXTURE: denied-directory-setflags=",
+                     call3(16, call3(2, (word)"/denied", 0x10000, 0), 0x40086602, (word)&nodump));
+        print_result("GINUX_FIXTURE: denied-getflags=",
+                     call3(16, denied, 0x80086601 /* FS_IOC_GETFLAGS */, (word)&flags));
+        print_result("GINUX_FIXTURE: allowed-setflags=",
+                     call3(16, allowed, 0x40086602, (word)&nodump));
+        call3(293, (word)fds, 0, 0);
+        print_result("GINUX_FIXTURE: pipe-ioctl=", call3(16, fds[0], 0xdead, 0));
+        print_result("GINUX_FIXTURE: memfd-ioctl=",
+                     call3(16, call3(319, (word)"flags", 0, 0), 0xdead, 0));
+
+        print_result("GINUX_FIXTURE: denied-bind=",
+                     call3(49, call3(41, 1, 1, 0), (word)&direct, sizeof direct));
+        print_result("GINUX_FIXTURE: denied-link-bind=",
+                     call3(49, call3(41, 1, 1, 0), (word)&link_path, sizeof link_path));
+        call4(53, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0, (word)fds);
+        print_result("GINUX_FIXTURE: denied-pair-bind=",
+                     call3(49, fds[0], (word)&pair_path, sizeof pair_path));
+        call3(80, (word)"/denied", 0, 0);
+        print_result("GINUX_FIXTURE: denied-relative-bind=",
+                     call3(49, fds[0], (word)&relative, sizeof relative));
+        call3(80, (word)"/", 0, 0);
+        print_result("GINUX_FIXTURE: allowed-bind=",
+                     call3(49, call3(41, 1, 1, 0), (word)&allowed_path, sizeof allowed_path));
+        print_result("GINUX_FIXTURE: allowed-pair-bind=",
+                     call3(49, fds[0], (word)&allowed_pair, sizeof allowed_pair));
+        print_result("GINUX_FIXTURE: invalid-pair-bind=",
+                     call3(49, fds[1], (word)&(unsigned short[8]){2}, 16));
+
+        /* Deduplication names its target in the argument, so a source that
+         * may be written reaches a denied file open read-only. */
+        struct { word offset, length; unsigned short count, pad; unsigned pad2;
+                 long target; word target_offset, bytes; int status; unsigned pad3; }
+            dedupe = {0, 4, 1, 0, 0, denied, 0, 0, 77, 0};
+        call3(1, allowed, (word)"keep", 4);
+        print_result("GINUX_FIXTURE: denied-dedupe=",
+                     call3(16, allowed, 0xc0189436 /* FIDEDUPERANGE */, (word)&dedupe));
+        print_result("GINUX_FIXTURE: denied-dedupe-status=", dedupe.status);
+
+        /* The child blocks in its open of a FIFO and holds the filesystem
+         * read lease until the parent opens the other end. A bind that names
+         * no path (here an autobind) must not wait for it. */
+        static const word pause[2] = {0, 200000000};
+        static int pause_word = 0;
+        call3(133, (word)"/tmp/bind-gate", 0010600, 0);
+        long reader = call3(57, 0, 0, 0);
+        if (reader == 0) call3(231, call3(2, (word)"/tmp/bind-gate", 0, 0) < 0, 0, 0);
+        /* A bounded sleep stands in for knowing that the child is blocked. */
+        call6(202, (word)&pause_word, 128 /* FUTEX_WAIT_PRIVATE */, 0, (word)pause, 0, 0);
+        print_result("GINUX_FIXTURE: autobind-during-fifo-open=",
+                     call3(49, fds[1], (word)&direct, 2));
+        call3(2, (word)"/tmp/bind-gate", 1 /* O_WRONLY */, 0);
+        print_result("GINUX_FIXTURE: fifo-reader-reaped=",
+                     call4(61, reader, 0, 0, 0) == reader);
+        return 0;
+    }
     case '8': {
         /* scripts/test-native-supervision.py denies writes below
          * /tmp/long-denied and makes six 100-byte directories below it and

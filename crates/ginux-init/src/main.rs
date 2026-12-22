@@ -7115,6 +7115,21 @@ fn supervise_native(
             let syscall = registers.orig_rax;
             let requested_filesystem_lease = if task.filesystem_wait.is_waiting() {
                 task.filesystem_wait
+            } else if mode == 3
+                && native_bind_needs_judgment(
+                    instance.config(),
+                    &descriptor_tables[task.descriptor_table],
+                    &socket_objects,
+                    &registers,
+                )
+                && native_bind_may_name_path(host_pid, &registers)
+            {
+                // Binding an AF_UNIX path creates a name the write-deny list
+                // judges, so like the other namespace changes it holds the
+                // exclusive generation from the check to its exit. Other
+                // binds must not wait for it: a reader may be blocked in the
+                // open of a FIFO that the binding process opens next.
+                ginux_fs_policy::namespace_commit::Lease::Write
             } else {
                 ginux_fs_policy::namespace_commit::lease_for(syscall)
             };
@@ -9081,6 +9096,49 @@ fn supervise_native(
             }
             continue;
         }
+        // Under a write-deny list, a bind that may name an AF_UNIX path is
+        // judged from one copy of its address and replayed from that copy, so
+        // a thread cannot change the path after the check. A copy that names
+        // no path is replayed unchanged and answered by the kernel.
+        let mut bind_snapshot = None;
+        if mode == 3
+            && native_bind_needs_judgment(
+                instance.config(),
+                &descriptor_tables[task.descriptor_table],
+                &socket_objects,
+                &registers,
+            )
+        {
+            match native_network::Pending::snapshot_bind(
+                host_pid,
+                task_index,
+                &registers,
+                &mut network_buffers[task_index],
+            ) {
+                Ok(snapshot) => bind_snapshot = Some(snapshot),
+                Err(error) => {
+                    write_all(b"emulate surface=immutable-bind-address result=");
+                    write_i64(error);
+                    write_all(b"\n");
+                    registers.orig_rax = u64::MAX;
+                    task.awaiting_exit = true;
+                    task.override_exit = true;
+                    task.override_result = error;
+                    tasks[task_index] = Some(task);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                    {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native bind address refusal failed",
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
         // Open, openat and linkat of `/proc/self/fd/N` are served by
         // rewriting the path to the instance path of the file descriptor N
         // names, installed in the call's read-only replay mapping. That one
@@ -9109,6 +9167,38 @@ fn supervise_native(
                 .as_slice()
                 .is_empty()
             && match syscall {
+                // An ioctl may change its descriptor's file whatever the
+                // access mode; only known queries pass unjudged.
+                16 => {
+                    // FIDEDUPERANGE changes the files whose descriptors its
+                    // argument lists, not the one it is called on.
+                    registers.rsi as u32 == 0xc018_9436
+                        || (!native_read_only_ioctl(registers.rsi)
+                            && !native_fd_contains(
+                                &descriptor_tables[task.descriptor_table].console_fds,
+                                registers.rdi as u32 as usize,
+                            )
+                            && native_ioctl_write_denied(
+                                instance.config(),
+                                host_pid,
+                                registers.rdi,
+                                memfd_device,
+                            ))
+                }
+                // A path that appeared in the address after the lease was
+                // decided is refused: it would be judged without the lease.
+                49 => bind_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.unix_path(&network_buffers[task_index]))
+                    .is_some_and(|name| {
+                        task.filesystem_lease != ginux_fs_policy::namespace_commit::Lease::Write
+                            || native_bind_path_denied(
+                                instance.config(),
+                                root_descriptor,
+                                host_pid,
+                                name,
+                            )
+                    }),
                 2 if registers.rsi & 3 != 0
                     || registers.rsi & (O_CREATE_HOST | O_TRUNC_HOST) as u64 != 0 =>
                 {
@@ -13037,6 +13127,31 @@ fn supervise_native(
                         continue;
                     }
                 }
+                if let Some(snapshot) = bind_snapshot {
+                    task.network_call = snapshot;
+                    if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native bind mask block failed",
+                        );
+                        task.network_call = native_network::Pending::empty();
+                        tasks[task_index] = Some(task);
+                        continue;
+                    }
+                    task.network_call.map(&mut registers);
+                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
+                        native_killed_or_fail(
+                            instance,
+                            pid,
+                            host_pid,
+                            b"native bind snapshot setup failed",
+                        );
+                        tasks[task_index] = Some(task);
+                        continue;
+                    }
+                }
                 write_all(b"mediate surface=");
                 line(balanced_surface_name(if mode == 3 {
                     systemd_surface(syscall, shared_network)
@@ -13539,6 +13654,30 @@ fn native_socket_family(
         .and_then(|object| objects.get(object))
         .filter(|object| object.in_use)
         .map(|object| object.address_family)
+}
+
+/// Whether a bind may create a name the write-deny list has to judge: any
+/// bind but one on a socket tracked as Internet, whose address the network
+/// policy already copies and checks. A socketpair end has no tracked family.
+fn native_bind_needs_judgment(
+    config: &InstanceConfig,
+    table: &NativeDescriptorTable,
+    objects: &[NativeSocketObject; NATIVE_SOCKET_OBJECT_LIMIT],
+    registers: &UserRegs,
+) -> bool {
+    registers.orig_rax == 49
+        && !config.filesystem_write_deny.as_slice().is_empty()
+        && !native_socket_is_ip(table, objects, registers.rdi)
+}
+
+/// Whether the bind address is an AF_UNIX path in the caller's memory right
+/// now. Only the lease is chosen by it; the copied address is what is judged.
+/// An address that cannot be read here counts as a path.
+fn native_bind_may_name_path(host_pid: usize, registers: &UserRegs) -> bool {
+    let mut start = [0u8; 3];
+    registers.rdx >= 3
+        && (!read_tracee_bytes(host_pid, registers.rsi as usize, &mut start)
+            || (start[..2] == 1u16.to_ne_bytes() && start[2] != 0))
 }
 
 fn native_socket_is_ip(
@@ -14780,7 +14919,8 @@ fn translate_proc_self_fd_target(
 }
 
 /// Judges the instance path that a `/proc/self/fd/N` call is rewritten to
-/// (translate_proc_self_fd_target) under the write-deny list. The path is
+/// (translate_proc_self_fd_target), or that a bind creates
+/// (native_bind_path_denied), under the write-deny list. The path is
 /// resolved in the instance root as the kernel will resolve the rewritten
 /// path, following the final symlink only when `follow_final` is set.
 #[inline(never)]
@@ -15214,6 +15354,126 @@ fn native_fd_write_denied(config: &InstanceConfig, host_pid: usize, dirfd: u64) 
         write_all(b"\n");
     }
     denied
+}
+
+/// ioctl requests that change no file: terminal and descriptor queries, the
+/// descriptor flags, and the inode and extent queries. The kernel reads the
+/// request as 32 bits.
+const fn native_read_only_ioctl(request: u64) -> bool {
+    let request = request as u32;
+    matches!(
+        request,
+        0x5401 // TCGETS
+            | 0x5405 // TCGETA
+            | 0x540f // TIOCGPGRP
+            | 0x5411 // TIOCOUTQ
+            | 0x5413 // TIOCGWINSZ
+            | 0x5415 // TIOCMGET
+            | 0x5419 // TIOCGSOFTCAR
+            | 0x541b // FIONREAD
+            | 0x5424 // TIOCGETD
+            | 0x5429 // TIOCGSID
+            | 0x802c_542a // TCGETS2
+            | 0x8004_5430 // TIOCGPTN
+            | 0x8004_5432 // TIOCGDEV
+            | 0x8004_5438 // TIOCGPKT
+            | 0x8004_5439 // TIOCGPTLCK
+            | 0x8004_5440 // TIOCGEXCL
+            | 0x5421 // FIONBIO
+            | 0x5450 // FIONCLEX
+            | 0x5451 // FIOCLEX
+            | 0x5460 // FIOQSIZE
+            | 0x8008_6601 // FS_IOC_GETFLAGS
+            | 0x8004_6601 // FS_IOC32_GETFLAGS
+            | 0x801c_581f // FS_IOC_FSGETXATTR
+            | 0x8008_7601 // FS_IOC_GETVERSION
+            | 0x8004_7601 // FS_IOC32_GETVERSION
+            | 0x2 // FIGETBSZ
+            | 0xc020_660b // FS_IOC_FIEMAP
+            | 0xc004_6686 // FS_IOC_MEASURE_VERITY
+            | 0x8100_9431 // FS_IOC_GETFSLABEL
+    )
+}
+
+/// Any other ioctl is judged as a write to its descriptor's file
+/// (native_fd_write_denied), since many change that file through a read-only
+/// descriptor (FS_IOC_SETFLAGS, FS_IOC_FSSETXATTR, FS_IOC_ENABLE_VERITY).
+/// Unlike there, a descriptor without an instance path passes when no deny
+/// entry can cover it: a memfd, or anything that is not a file with a name.
+fn native_ioctl_write_denied(
+    config: &InstanceConfig,
+    host_pid: usize,
+    fd: u64,
+    memfd_device: Option<u64>,
+) -> bool {
+    let mut target = [0u8; 4096];
+    native_fd_write_denied(config, host_pid, fd)
+        && (native_fd_instance_target(host_pid, fd as u32 as usize, &mut target).is_some()
+            || (native_fd_names_file(host_pid, fd as u32 as usize)
+                && !native_fd_is_memfd(host_pid, fd, memfd_device)))
+}
+
+/// Whether the tracee's descriptor `fd` is open on a regular file or a
+/// directory that has a path on the host. Pipes, sockets, terminals and
+/// kernel objects such as pidfds, whose link is no path, are not. A
+/// descriptor that cannot be examined counts as one (fail closed).
+fn native_fd_names_file(host_pid: usize, fd: usize) -> bool {
+    const S_IFMT: u32 = 0o170000;
+    let mut path = [0u8; 64];
+    if native_proc_fd_link(host_pid, fd, &mut path).is_none() {
+        return true;
+    }
+    let mut first = [0u8; 1];
+    let link_len = unsafe {
+        syscall4(
+            ginux_core::SYS_READLINKAT as usize,
+            AT_FDCWD,
+            path.as_ptr() as usize,
+            first.as_mut_ptr() as usize,
+            first.len(),
+        )
+    };
+    if link_len == 1 && first[0] != b'/' {
+        return false;
+    }
+    let mut stat = [0u64; 18];
+    let stat_result = unsafe {
+        syscall4(
+            SYS_NEWFSTATAT_HOST,
+            AT_FDCWD,
+            path.as_ptr() as usize,
+            stat.as_mut_ptr() as usize,
+            0,
+        )
+    };
+    stat_result < 0 || matches!(stat[3] as u32 & S_IFMT, 0o100000 | 0o040000)
+}
+
+/// Judges the path an AF_UNIX bind creates, already copied from the tracee,
+/// relative to its cwd and without following the last component. A path
+/// that cannot be resolved is denied.
+#[inline(never)]
+fn native_bind_path_denied(
+    config: &InstanceConfig,
+    root_descriptor: usize,
+    host_pid: usize,
+    name: &[u8],
+) -> bool {
+    let mut path = [0u8; 2 * NATIVE_PATH_MAX];
+    let mut length = 0usize;
+    if name.first() != Some(&b'/') {
+        let mut cwd = [0u8; NATIVE_PATH_MAX];
+        let Some(cwd_len) = native_proc_link_instance_target(host_pid, b"/cwd", &mut cwd) else {
+            return true;
+        };
+        if native_buffer_append(&mut path, &mut length, &cwd[..cwd_len]).is_none()
+            || native_buffer_append(&mut path, &mut length, b"/").is_none()
+        {
+            return true;
+        }
+    }
+    native_buffer_append(&mut path, &mut length, name).is_none()
+        || native_proc_fd_write_denied(config, root_descriptor, &path[..length], false)
 }
 
 /// Build the NUL-terminated `/proc/<host_pid>/fd/<fd>` path in `output`.
