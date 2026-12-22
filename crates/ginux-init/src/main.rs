@@ -125,6 +125,7 @@ const SYS_CLOSE_RANGE_HOST: usize = 436;
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
 const EAFNOSUPPORT: i64 = 97;
+const EAGAIN: i64 = 11;
 const PR_SET_PDEATHSIG: usize = 1;
 const SECCOMP_IOCTL_NOTIF_RECV: usize = 0xc050_2100;
 const SECCOMP_IOCTL_NOTIF_SEND: usize = 0xc018_2101;
@@ -3440,6 +3441,9 @@ struct NativeSupervisorTask {
     // mappings can disappear with an ordinary forked task, but a shared-VM
     // task cannot leave one behind for a sibling.
     shared_vm: bool,
+    // A fork or clone was let through and its child is not in the process
+    // table yet.
+    creating_task: bool,
     awaiting_exit: bool,
     override_exit: bool,
     override_result: i64,
@@ -6182,6 +6186,7 @@ fn supervise_native(
         virtual_id: root_virtual,
         start_ticks: 0,
         shared_vm: false,
+        creating_task: false,
         awaiting_exit: false,
         override_exit: false,
         override_result: 0,
@@ -6577,6 +6582,7 @@ fn supervise_native(
                 virtual_id: child_virtual,
                 start_ticks: child_start_ticks,
                 shared_vm: event == PTRACE_EVENT_CLONE,
+                creating_task: false,
                 awaiting_exit: false,
                 override_exit: false,
                 override_result: 0,
@@ -6655,6 +6661,7 @@ fn supervise_native(
             // multithreaded workloads share that text, so an unrelated
             // sibling can hit the breakpoint and bring down the instance.
             task.awaiting_exit = true;
+            task.creating_task = false;
             task.override_exit = true;
             task.override_result = child_virtual.pid as i64;
             tasks[task_index] = Some(task);
@@ -7086,6 +7093,14 @@ fn supervise_native(
             }
             unsafe { registers.assume_init() }
         };
+        // The call that was to create a task is over. A clone3 replay first
+        // maps its snapshot, and that stop is not the end of the call.
+        if matches!(
+            task.clone_call.phase,
+            native_clone::Phase::Idle | native_clone::Phase::Unmap
+        ) {
+            task.creating_task = false;
+        }
 
         // A mode-3 pathname's first stop only snapshots its caller bytes. Its
         // replay stop is the policy/commit boundary. Acquire namespace and
@@ -9545,10 +9560,29 @@ fn supervise_native(
                 continue;
             }
         }
+        // clone3 is judged where its arguments are copied.
+        let creates_task = mode == 3 && !bootstrap_phase && matches!(syscall, 56..=58);
+        let task_limit_reached = creates_task
+            && native_task_limit_reached(
+                instance.config(),
+                &processes,
+                &tasks,
+                task_index,
+                if syscall == process_hooks::SYS_CLONE {
+                    registers.rdi
+                } else {
+                    0
+                },
+            );
         let decision = if local_policy_denied || descriptor_authority_denied {
             ginux_core::Decision {
                 syscall,
                 action: Action::Deny(EPERM as i32),
+            }
+        } else if task_limit_reached && !matches!(contract_action, ContractAction::Deny(_)) {
+            ginux_core::Decision {
+                syscall,
+                action: Action::Deny(EAGAIN as i32),
             }
         } else {
             match contract_action {
@@ -9566,6 +9600,9 @@ fn supervise_native(
                 }
             }
         };
+        if creates_task && !matches!(decision.action, Action::Deny(_)) {
+            task.creating_task = true;
+        }
         write_all(b"GINUX_NATIVE_AUDIT: sequence=");
         write_u64(sequence);
         write_all(b" instance=");
@@ -12642,6 +12679,17 @@ fn supervise_native(
                         {
                             return Err(error);
                         }
+                        if !bootstrap_phase
+                            && native_task_limit_reached(
+                                instance.config(),
+                                &processes,
+                                &tasks,
+                                task_index,
+                                snapshot.flags(),
+                            )
+                        {
+                            return Err(-EAGAIN);
+                        }
                         if snapshot.flags() & 0x2_0000_0000 != 0 {
                             let owned = native_virtual_kernel_fd(
                                 &virtual_kernel_fds,
@@ -12663,6 +12711,7 @@ fn supervise_native(
                 match snapshot {
                     Ok(snapshot) => {
                         task.clone_call = snapshot;
+                        task.creating_task = true;
                         if !native_replay_signal_begin(host_pid, &mut task.replay_signal_mask) {
                             native_killed_or_fail(
                                 instance,
@@ -12671,6 +12720,7 @@ fn supervise_native(
                                 b"native clone mask block failed",
                             );
                             task.clone_call = native_clone::Pending::empty();
+                            task.creating_task = false;
                             tasks[task_index] = Some(task);
                             continue;
                         }
@@ -13048,6 +13098,30 @@ fn supervise_native(
         }
         tasks[task_index] = Some(task);
     }
+}
+
+/// Whether one more task would exceed `max_processes` or `max_threads`, which
+/// counts every task, a process's first thread included. Ended processes count
+/// until they are waited for, as in the kernel. Another task's fork or clone
+/// that is under way counts as a process, so simultaneous calls cannot exceed a
+/// limit together.
+fn native_task_limit_reached(
+    config: &InstanceConfig,
+    processes: &ProcessTable<128>,
+    tasks: &[Option<NativeSupervisorTask>; 128],
+    caller: usize,
+    clone_flags: u64,
+) -> bool {
+    let creating = tasks
+        .iter()
+        .enumerate()
+        .filter(|(slot, task)| *slot != caller && task.is_some_and(|task| task.creating_task))
+        .count();
+    if (processes.active() + creating) as u64 >= config.process_max_threads {
+        return true;
+    }
+    clone_flags & process_hooks::CLONE_THREAD == 0
+        && (processes.active_processes() + creating) as u64 >= config.process_max_processes
 }
 
 fn native_clone_start_child(task: &mut NativeSupervisorTask) -> Option<()> {

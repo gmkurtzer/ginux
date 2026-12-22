@@ -798,6 +798,15 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
         self.tasks.iter().filter(|task| task.occupied).count()
     }
 
+    /// Processes, ended ones not yet waited for included, without their
+    /// further threads.
+    pub fn active_processes(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|task| task.occupied && task.id.pid == task.tgid)
+            .count()
+    }
+
     pub fn views(&self, output: &mut [TaskView]) -> usize {
         let mut count = 0usize;
         for task in self.tasks.iter().filter(|task| task.occupied) {
@@ -1882,6 +1891,18 @@ mod tests {
                 .status,
             ChildStatus::Exited(19)
         );
+    }
+
+    #[test]
+    fn active_processes_leaves_out_threads_and_keeps_zombies() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let child = table.fork(init).unwrap();
+        table.clone_thread(child).unwrap();
+        assert_eq!((table.active(), table.active_processes()), (3, 2));
+        let short = table.fork(init).unwrap();
+        table.exit(short, 0).unwrap();
+        assert_eq!((table.active(), table.active_processes()), (4, 3));
     }
 
     #[test]

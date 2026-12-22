@@ -116,6 +116,14 @@ filesystem and syscall rules.
 set-ID execution. Existing set-ID bits do not grant virtual or host authority
 unless the corresponding executable path is allowed.
 
+## Process and thread limits
+
+In native mode `max_processes` counts processes and `max_threads` counts every
+task, a process's first thread included. Ended processes count until they are
+waited for. At a limit `fork`, `vfork`, `clone` and `clone3` fail with `EAGAIN`.
+The native backend holds 128 tasks in all, so only smaller limits are reached.
+Pre-boot hooks run before the limits apply.
+
 ## Synthetic kernel views
 
 `/proc` and `/sys` are always synthetic, Ginux-owned views. The
