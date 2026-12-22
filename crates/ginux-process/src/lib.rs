@@ -249,6 +249,25 @@ pub struct WaitResult {
     pub status: ChildStatus,
 }
 
+/// What a fork or clone creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewTask {
+    Process,
+    /// A further thread of its creator's process.
+    Thread,
+}
+
+impl NewTask {
+    pub const fn from_clone_flags(flags: u64) -> Self {
+        const CLONE_THREAD: u64 = 0x1_0000;
+        if flags & CLONE_THREAD == 0 {
+            Self::Process
+        } else {
+            Self::Thread
+        }
+    }
+}
+
 pub struct ProcessTable<const TASKS: usize> {
     tasks: [Task; TASKS],
     next_pid: u32,
@@ -796,6 +815,33 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
 
     pub fn active(&self) -> usize {
         self.tasks.iter().filter(|task| task.occupied).count()
+    }
+
+    /// Processes, ended ones not yet waited for included, without their
+    /// further threads.
+    pub fn active_processes(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|task| task.occupied && task.id.pid == task.tgid)
+            .count()
+    }
+
+    /// Whether creating `new` would exceed `max_processes` or `max_threads`,
+    /// which counts every task, a process's first thread included. Ended
+    /// processes count until they are waited for, as in the kernel. The
+    /// `creating` counts are of admitted tasks that are not in the table yet; a
+    /// thread among them takes no process place.
+    pub fn limit_reached(
+        &self,
+        new: NewTask,
+        creating_processes: usize,
+        creating_threads: usize,
+        max_processes: u64,
+        max_threads: u64,
+    ) -> bool {
+        (self.active() + creating_processes + creating_threads) as u64 >= max_threads
+            || new == NewTask::Process
+                && (self.active_processes() + creating_processes) as u64 >= max_processes
     }
 
     pub fn views(&self, output: &mut [TaskView]) -> usize {
@@ -1882,6 +1928,40 @@ mod tests {
                 .status,
             ChildStatus::Exited(19)
         );
+    }
+
+    #[test]
+    fn active_processes_leaves_out_threads_and_keeps_zombies() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        let child = table.fork(init).unwrap();
+        table.clone_thread(child).unwrap();
+        assert_eq!((table.active(), table.active_processes()), (3, 2));
+        let short = table.fork(init).unwrap();
+        table.exit(short, 0).unwrap();
+        assert_eq!((table.active(), table.active_processes()), (4, 3));
+    }
+
+    #[test]
+    fn a_thread_under_way_takes_a_thread_place_but_no_process_place() {
+        let mut table: ProcessTable<8> = ProcessTable::new();
+        let init = table.create_init(Credentials::root()).unwrap();
+        table.fork(init).unwrap();
+        let reached = |new, processes, threads, max_processes, max_threads| {
+            table.limit_reached(new, processes, threads, max_processes, max_threads)
+        };
+        // One process place is left.
+        assert!(!reached(NewTask::Process, 0, 1, 3, 8));
+        assert!(!reached(NewTask::Process, 0, 5, 3, 8));
+        assert!(reached(NewTask::Process, 1, 0, 3, 8));
+        // Threads need no process place.
+        assert!(!reached(NewTask::Thread, 1, 0, 3, 8));
+        // One thread place is left, and either kind takes it.
+        for new in [NewTask::Process, NewTask::Thread] {
+            assert!(!reached(new, 0, 0, 8, 3));
+            assert!(reached(new, 0, 1, 8, 3));
+            assert!(reached(new, 1, 0, 8, 3));
+        }
     }
 
     #[test]
