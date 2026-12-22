@@ -230,6 +230,48 @@ impl Pending {
         Ok(pending)
     }
 
+    /// Snapshot a bind address of any family, so that the path judged
+    /// (unix_path) is the one the kernel binds.
+    pub fn snapshot_bind(
+        pid: usize,
+        slot: usize,
+        regs: &UserRegs,
+        buffer: &mut Buffer,
+    ) -> Result<Self, i64> {
+        if !(2..=MAX_SOCKADDR as u64).contains(&regs.rdx) {
+            return Err(-EINVAL);
+        }
+        buffer.reset();
+        let offset = buffer.copy_from_tracee(pid, regs.rsi, regs.rdx as usize, 8)?;
+        let mut pending = Self {
+            phase: Phase::Map,
+            original_syscall: regs.orig_rax,
+            original: arguments(regs),
+            rip: regs.rip,
+            address: BASE + slot as u64 * STRIDE,
+            message_count: 1,
+            sockaddr_offset: offset,
+            ..Self::empty()
+        };
+        pending.replay[0] = [regs.rdi, pending.address + offset as u64, regs.rdx, 0, 0, 0];
+        Ok(pending)
+    }
+
+    /// The filesystem path of a snapshotted `AF_UNIX` address, up to its
+    /// first NUL as the kernel reads it. None for an unnamed or abstract
+    /// address and for any other family.
+    pub fn unix_path<'a>(&self, buffer: &'a Buffer) -> Option<&'a [u8]> {
+        let length = self.original[2] as usize;
+        let address = buffer.bytes.get(self.sockaddr_offset..)?.get(..length)?;
+        if address.get(..2)? != 1u16.to_ne_bytes() {
+            return None;
+        }
+        address[2..]
+            .split(|byte| *byte == 0)
+            .next()
+            .filter(|path| !path.is_empty())
+    }
+
     /// Whether this is a `connect(AF_UNSPEC)` that dissolves an association.
     pub fn is_disconnect(&self) -> bool {
         self.disconnect

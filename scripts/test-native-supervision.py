@@ -864,6 +864,63 @@ port_forwards = ["udp/lo/18083/18081"]'''))
               and (long_dirs["long-allowed"] / "made/file").is_file()
               and (long_dirs["long-allowed"] / "made/relative").is_file()
               and not (long_dirs["long-denied"] / "file").exists(), code, out)
+        # An inode ioctl on a read-only descriptor and an AF_UNIX bind change
+        # what the write-deny list protects. The shared backend is the one
+        # that lets the workload make AF_UNIX sockets.
+        deny_calls = work / "deny-ioctl-bind.toml"
+        deny_calls.write_text(configured.read_text().replace(
+            'create = ["/"]\n', 'create = ["/"]\ndeny = ["/denied"]\n', 1).replace(
+            '[network]\nbackend = "none"', '[network]\nbackend = "shared"'))
+        if ('deny = ["/denied"]' not in deny_calls.read_text()
+                or 'backend = "shared"' not in deny_calls.read_text()):
+            raise RuntimeError("write deny was not added to the configuration")
+        shutil.rmtree(root / "denied", ignore_errors=True)
+        (root / "denied").mkdir()
+        (root / "denied/file").write_bytes(b"keep")
+        (root / "tmp/denied-link").symlink_to("/denied")
+        for path in (root / "denied", root / "denied/file"):
+            os.chown(path, 65534, 65534)
+
+        def inode_flags(path):
+            descriptor = os.open(path, os.O_RDONLY)
+            try:
+                flags = array.array("i", [0])
+                fcntl.ioctl(descriptor, 0x80086601, flags, True)  # FS_IOC_GETFLAGS
+                return flags[0]
+            except OSError as error:
+                return -error.errno
+            finally:
+                os.close(descriptor)
+
+        # A filesystem without inode flags answers with its own errno.
+        before = [inode_flags(root / "denied"), inode_flags(root / "denied/file")]
+        flags_result = min(before[1], 0)
+        code, out = run("?-deny-ioctl-bind", deny_calls, configured_launch=True)
+        fixture = [line for line in out.splitlines() if line.startswith("GINUX_FIXTURE: ")]
+        check("write deny covers ioctl and AF_UNIX bind", code == 0 and fixture == [
+            "GINUX_FIXTURE: denied-setflags=-1",
+            "GINUX_FIXTURE: denied-setflags-high-bits=-1",
+            "GINUX_FIXTURE: denied-fssetxattr=-1",
+            "GINUX_FIXTURE: denied-directory-setflags=-1",
+            f"GINUX_FIXTURE: denied-getflags={flags_result}",
+            f"GINUX_FIXTURE: allowed-setflags={flags_result}",
+            "GINUX_FIXTURE: pipe-ioctl=-25",
+            "GINUX_FIXTURE: memfd-ioctl=-25",
+            "GINUX_FIXTURE: denied-bind=-1",
+            "GINUX_FIXTURE: denied-link-bind=-1",
+            "GINUX_FIXTURE: denied-pair-bind=-1",
+            "GINUX_FIXTURE: denied-relative-bind=-1",
+            "GINUX_FIXTURE: allowed-bind=0",
+            "GINUX_FIXTURE: allowed-pair-bind=0",
+            "GINUX_FIXTURE: invalid-pair-bind=-22",
+            "GINUX_FIXTURE: denied-dedupe=-1",
+            "GINUX_FIXTURE: denied-dedupe-status=77",
+            "GINUX_FIXTURE: autobind-during-fifo-open=0",
+            "GINUX_FIXTURE: fifo-reader-reaped=1"]
+              and "GINUX_POLICY_PATH: requested=/tmp/denied-link/linked resolved=/denied/linked" in out
+              and [inode_flags(root / "denied"), inode_flags(root / "denied/file")] == before
+              and os.listdir(root / "denied") == ["file"]
+              and (root / "tmp/socket").is_socket() and (root / "tmp/pair").is_socket(), code, out)
         # Every descriptor the supervisor tracks as the console, and the
         # vectored and positional writes on it, belong to device.console.write.
         denied_console = work / "denied-console-write.toml"
