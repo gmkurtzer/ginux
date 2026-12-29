@@ -129,29 +129,33 @@ contracts, or Ginux isolation.
 - Gate 43 Rocky Linux 10 KVM certification (`2` warmups, `10` retained
   `5000 ms` samples per row, clean commit
   `023648f9d7baf8f4c676a654c760d79bb948f21e`, byte-identical allocator and
-  benchmark harness to rebased `b81b0262`):
+  benchmark harness to rebased `b81b0262`; `190498fa` made an iterator-only
+  `clippy::needless_range_loop` cleanup in remote-free scans):
   - Raw samples and provenance: `benchmarks/allocator/rocky-kvm-parity.tsv` and
     `benchmarks/allocator/rocky-kvm-parity-provenance.txt`.
   - Report validation: `./scripts/bench-allocator-parity-report.sh` ->
     `ALLOCATOR_PARITY_REPORT: PASS` (18/18 rows individually >= 0.95x
     throughput, <= 1.05x latency, CV <= 6.58%, `small-churn` fragmentation
     proxy `1.574x` to `1.883x`).
-  - Pre-optimization (`176bcaf2`) vs optimized (`023648f9`) diagnostic KVM
-    comparison: `small-churn` 47.8M/76.5M/98.9M -> 158.0M/306.8M/614.9M ops/s
-    (`4.35x/4.25x/4.28x` native); `mixed-sizes` 49.5M/77.6M/118.6M ->
-    167.3M/327.0M/649.5M ops/s (`1.63x/1.60x/1.59x` native);
-    `calloc-realloc-aligned` 0.78M/0.52M/0.38M -> 71.0M/144.5M/176.2M ops/s
-    (`3.63x/3.67x/2.71x` native); `cross-thread` 47.9M/10.3M/17.4M ->
-    139.4M/13.1M/23.4M ops/s (`0.996x/0.959x/1.076x` native); `large-reclaim`
-    21k/36k/55k -> 7.02M/14.03M/27.51M ops/s (`1.032x/1.033x/1.028x` native);
-    `packaged-workload` 49.1k/97.2k/196.4k -> 50.0k/100.2k/199.6k ops/s
-    (`1.023x/1.016x/1.028x` native).
+  - Pre-optimization (`176bcaf2`, `500 ms x 3` diagnostic KVM run) vs certified
+    optimized (`023648f9`, `5000 ms x 10` KVM certification): `small-churn`
+    47.8M/76.5M/98.9M -> 158.0M/306.8M/614.9M ops/s (`4.35x/4.25x/4.28x`
+    native); `mixed-sizes` 49.5M/77.6M/118.6M -> 167.3M/327.0M/649.5M ops/s
+    (`1.63x/1.60x/1.59x` native); `calloc-realloc-aligned` 0.78M/0.52M/0.38M ->
+    71.0M/144.5M/176.2M ops/s (`3.63x/3.67x/2.71x` native); `cross-thread`
+    47.9M/10.3M/17.4M -> 139.4M/13.1M/23.4M ops/s (`0.996x/0.959x/1.076x`
+    native); `large-reclaim` 21k/36k/55k -> 7.02M/14.03M/27.51M ops/s
+    (`1.032x/1.033x/1.028x` native); `packaged-workload` 49.1k/97.2k/196.4k ->
+    50.0k/100.2k/199.6k ops/s (`1.023x/1.016x/1.028x` native).
   - Harness self-tests: `make test-allocator-parity-harness` ->
     `ALLOCATOR_PARITY_HARNESS_SELFTEST: PASS (9/9 negative + 1 positive)`.
-  - Allocator conformance and unit tests: `GINUX_ALLOCATOR_CONFORMANCE: PASS`,
+  - Allocator conformance, unit, and CI checks: `GINUX_ALLOCATOR_CONFORMANCE: PASS`,
     `GINUX_ALLOCATOR_ROCKY: PASS`, `cargo test --offline --locked -p ginux-allocator`
-    (9/9 passed), `cargo clippy --offline -p ginux-allocator --all-targets -- -D warnings`
-    (0 warnings), `shellcheck -x -s sh` on new scripts (0 warnings).
+    (9/9 passed on Rocky 10 KVM), GitHub Actions `check` workflow on `190498fa`
+    4/4 passed (`changes`, `static-and-unit` including `cargo fmt --check` and
+    Rust 1.100 `cargo clippy --all-targets -- -D warnings`, `launch-integration`,
+    `native-kill-at-stop`), `shellcheck -x -s sh` on new scripts (0 warnings),
+    and `git diff --check 748e672c..HEAD` (exit 0).
   - Rejected or reverted alternatives during profiling:
     - Keeping a single global `LIVE_ALLOCATIONS` counter and 131 KiB table
       compaction capped 4-thread guarded throughput around 10-12M ops/s;
@@ -184,15 +188,18 @@ contracts, or Ginux isolation.
 
 ## Delivery strategy
 
-- Working branch: `hdae/allocator-performance-parity`
+- Working branch: `hdae/allocator-performance-parity` (pushed to
+  `CG-8663/ginux`)
 - Intended base: `main` (`748e672c`)
-- Pull request: one dedicated Gate 43 pull request intended
+- Pull request: https://github.com/gmkurtzer/ginux/pull/474 (open)
 - Planned commits: benchmark stabilization; allocator hot-path optimizations;
-  certification evidence and documentation
+  certification evidence and documentation; CI lint and delivery-record updates
 - Actual commits: `55e6f62e` (Gate 43 fixed-duration parity harness and
   self-tests); `b81b0262` (owner-exclusive slab cache, batched remote frees,
-  and guarded mapping cache); this commit (Rocky 10 KVM certification evidence
-  and docs update)
+  and guarded mapping cache); `4789f4c1` (Rocky 10 KVM certification evidence
+  and docs update); `190498fa` (Rust 1.100 `clippy::needless_range_loop`
+  cleanup in remote-free scans); this commit (refresh PR #474 delivery record,
+  CI pass evidence, and `190498fa` note)
 
 ## Review policy and outcome
 
