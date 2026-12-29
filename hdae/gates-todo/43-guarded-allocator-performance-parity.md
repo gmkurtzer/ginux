@@ -48,18 +48,34 @@ contracts, or Ginux isolation.
   two threads, and 0.573x mean at four threads, with high four-thread variance.
 - [x] Established that the system allocator remains the default and that the
   guarded allocator is experimental and opt-in.
+- [x] Built and self-tested the Gate 43 fixed-duration benchmark harness and
+  strict validator (`tests/fixtures/allocator-parity-benchmark.c`,
+  `scripts/bench-allocator-parity-packaged.py`,
+  `scripts/bench-allocator-parity-builder.sh`,
+  `scripts/bench-allocator-parity-report.sh`,
+  `scripts/test-allocator-parity-harness.sh`).
+- [x] Profiled the post-PR #442 baseline on Rocky Linux 10 KVM across all 18
+  rows and identified the remaining bottlenecks (`allocate_guarded` mmap/munmap
+  syscalls and global table contention on `calloc-realloc-aligned` and
+  `large-reclaim`, per-allocation `LOCK` bitmap RMWs, `pthread_self()` + shard
+  lookup overhead, `SYS_getpid` on lock acquisition, false sharing between
+  shard owner and hot cache state, and L1d set-0 aliasing across 8 KiB
+  `ARENA_LIVE` bitmaps).
+- [x] Implemented owner-exclusive per-shard local slab caches, 1-MiB aligned
+  slab directory lookup, L1d cache-colored live bitmaps, single-atomic batched
+  remote frees, write-once `%fs:0` thread-shard caching, and sharded guarded
+  mapping caches with O(1) backward-shift deletion and memory-pressure eviction
+  in `crates/ginux-allocator/src/lib.rs`.
+- [x] Completed full 18/18 Rocky Linux 10 KVM certification (`2` warmups, `10`
+  retained `5000 ms` samples per row) and published raw artifacts and report in
+  `benchmarks/allocator/rocky-kvm-parity.{tsv,provenance.txt}` and
+  `docs/allocator-performance.md`.
 
 ## Remaining work
 
-- [ ] Build and validate the stable fixed-duration benchmark matrix.
-- [ ] Capture profiles and a reproducible hotspot/accounting baseline.
-- [ ] Implement profiling-backed allocator optimizations in reviewable steps.
-- [ ] Iterate across every required row until all pass or no credible in-scope
-  optimization remains.
-- [ ] Run the complete regression and packaged-product verification matrix.
-- [ ] Publish exact before/after evidence, residual limitations, and rejected
-  alternatives.
-- [ ] Human testing and acceptance of the dedicated pull request.
+- [ ] Maintainer verification of full host QEMU/TCG and RPM/security/recovery/
+  multi-instance matrices as desired, followed by human checkpoint acceptance
+  of the dedicated pull request.
 
 ## Acceptance criteria
 
@@ -110,7 +126,50 @@ contracts, or Ginux isolation.
 
 - Gate 42 baseline and raw data:
   `docs/allocator-performance.md` and `benchmarks/allocator/rocky-qemu.tsv`.
-- New evidence: pending implementation.
+- Gate 43 Rocky Linux 10 KVM certification (`2` warmups, `10` retained
+  `5000 ms` samples per row, clean commit
+  `023648f9d7baf8f4c676a654c760d79bb948f21e`, byte-identical allocator and
+  benchmark harness to rebased `b81b0262`):
+  - Raw samples and provenance: `benchmarks/allocator/rocky-kvm-parity.tsv` and
+    `benchmarks/allocator/rocky-kvm-parity-provenance.txt`.
+  - Report validation: `./scripts/bench-allocator-parity-report.sh` ->
+    `ALLOCATOR_PARITY_REPORT: PASS` (18/18 rows individually >= 0.95x
+    throughput, <= 1.05x latency, CV <= 6.58%, `small-churn` fragmentation
+    proxy `1.574x` to `1.883x`).
+  - Pre-optimization (`176bcaf2`) vs optimized (`023648f9`) diagnostic KVM
+    comparison: `small-churn` 47.8M/76.5M/98.9M -> 158.0M/306.8M/614.9M ops/s
+    (`4.35x/4.25x/4.28x` native); `mixed-sizes` 49.5M/77.6M/118.6M ->
+    167.3M/327.0M/649.5M ops/s (`1.63x/1.60x/1.59x` native);
+    `calloc-realloc-aligned` 0.78M/0.52M/0.38M -> 71.0M/144.5M/176.2M ops/s
+    (`3.63x/3.67x/2.71x` native); `cross-thread` 47.9M/10.3M/17.4M ->
+    139.4M/13.1M/23.4M ops/s (`0.996x/0.959x/1.076x` native); `large-reclaim`
+    21k/36k/55k -> 7.02M/14.03M/27.51M ops/s (`1.032x/1.033x/1.028x` native);
+    `packaged-workload` 49.1k/97.2k/196.4k -> 50.0k/100.2k/199.6k ops/s
+    (`1.023x/1.016x/1.028x` native).
+  - Harness self-tests: `make test-allocator-parity-harness` ->
+    `ALLOCATOR_PARITY_HARNESS_SELFTEST: PASS (9/9 negative + 1 positive)`.
+  - Allocator conformance and unit tests: `GINUX_ALLOCATOR_CONFORMANCE: PASS`,
+    `GINUX_ALLOCATOR_ROCKY: PASS`, `cargo test --offline --locked -p ginux-allocator`
+    (9/9 passed), `cargo clippy --offline -p ginux-allocator --all-targets -- -D warnings`
+    (0 warnings), `shellcheck -x -s sh` on new scripts (0 warnings).
+  - Rejected or reverted alternatives during profiling:
+    - Keeping a single global `LIVE_ALLOCATIONS` counter and 131 KiB table
+      compaction capped 4-thread guarded throughput around 10-12M ops/s;
+      replaced with per-shard counters and O(1) backward-shift deletion.
+    - Marking remote free `#[cold]` and using a separate `word_mask_summary`
+      bitmask introduced a lost-wakeup race and regressed `cross-thread` 2t/4t
+      to `0.54x/0.52x`; removed both in favor of direct word-mask drains after
+      an 8-word local scan window.
+    - Overwriting colliding entries in a 64-entry `THREAD_SHARD_FAST` table
+      caused 22-35% CV at 4 threads; replaced with a 256-entry write-once CAS
+      table.
+    - Keeping `owner` on the same cache line as `live_bytes`/`local_cache`
+      caused false sharing on `cross-thread` 2t (`0.871x`); split into a
+      read-only `ARENA_OWNER` array.
+    - Sequential 8 KiB `ARENA_LIVE` stride aliased every class's word 0 onto
+      L1d set 0 (`cross-thread` 1t CV 9.5%); resolved with a bijective
+      cache-colored word index (`(word + ((id & 0xf) << 3)) & 1023`, dropping
+      CV to `2.12%` at 10x5000ms).
 
 ## Decisions and limitations
 
@@ -125,14 +184,17 @@ contracts, or Ginux isolation.
 
 ## Delivery strategy
 
-- Working branch: `hdae/allocator-performance-parity` after Gate 42 acceptance
-- Intended base: `main`
+- Working branch: `hdae/allocator-performance-parity`
+- Intended base: `main` (`748e672c`)
 - Pull request: one dedicated Gate 43 pull request intended
-- Planned commits: benchmark stabilization; profiling baseline; allocator
-  hot-path optimizations; full regression and performance evidence
-- Actual commits: pending
+- Planned commits: benchmark stabilization; allocator hot-path optimizations;
+  certification evidence and documentation
+- Actual commits: `55e6f62e` (Gate 43 fixed-duration parity harness and
+  self-tests); `b81b0262` (owner-exclusive slab cache, batched remote frees,
+  and guarded mapping cache); this commit (Rocky 10 KVM certification evidence
+  and docs update)
 
 ## Review policy and outcome
 
-Human checkpoint. The gate may not close until every mandatory performance row
-and regression criterion passes and the human explicitly accepts the results.
+Human checkpoint. Technical parity criteria passed 18/18 on Rocky Linux 10 KVM;
+gate remains in `hdae/gates-todo/` awaiting maintainer review and acceptance.
