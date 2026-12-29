@@ -704,8 +704,8 @@ fn arena_live_bytes(shard: usize, class_idx: usize) -> usize {
     if remote.has_ever.load(Ordering::Acquire) {
         let words = (ARENA_BYTES >> shift).div_ceil(64);
         let mask_words = words.div_ceil(64);
-        for m in 0..mask_words {
-            let mut mask = remote.word_mask[m].load(Ordering::Acquire);
+        for (m, mask_atom) in remote.word_mask.iter().enumerate().take(mask_words) {
+            let mut mask = mask_atom.load(Ordering::Acquire);
             while mask != 0 {
                 let b = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -947,11 +947,11 @@ fn drain_remote_into_cache(id: usize, class: usize, words: usize, cache: &mut Lo
     let remote_map = &ARENA_REMOTE_FREED[id];
     let mask_words = words.div_ceil(64);
     let mut cached_count = hot.cache_count.load(Ordering::Relaxed);
-    for m in 0..mask_words {
-        if remote.word_mask[m].load(Ordering::Relaxed) == 0 {
+    for (m, mask_atom) in remote.word_mask.iter().enumerate().take(mask_words) {
+        if mask_atom.load(Ordering::Relaxed) == 0 {
             continue;
         }
-        let mut word_bits = remote.word_mask[m].swap(0, Ordering::AcqRel);
+        let mut word_bits = mask_atom.swap(0, Ordering::AcqRel);
         while word_bits != 0 {
             let b = word_bits.trailing_zeros() as usize;
             word_bits &= word_bits - 1;
