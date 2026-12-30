@@ -2244,7 +2244,12 @@ mod tests {
         let _test_guard = TEST_ALLOCATOR_LOCK.lock().expect("allocator test lock");
         let target_shard = thread_shard_for(current_thread_id());
         let parent_pid = current_pid();
-        assert_eq!(GUARDED_SHARDS[target_shard].owner_pid.load(Ordering::Acquire), 0);
+        assert_eq!(
+            GUARDED_SHARDS[target_shard]
+                .owner_pid
+                .load(Ordering::Acquire),
+            0
+        );
 
         let locked = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
@@ -2262,7 +2267,12 @@ mod tests {
         while !locked.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        assert_eq!(GUARDED_SHARDS[target_shard].owner_pid.load(Ordering::Acquire), parent_pid);
+        assert_eq!(
+            GUARDED_SHARDS[target_shard]
+                .owner_pid
+                .load(Ordering::Acquire),
+            parent_pid
+        );
 
         // SAFETY: child executes only allocator primitives and _exit().
         let child = unsafe { libc::fork() };
@@ -2271,7 +2281,9 @@ mod tests {
             // SAFETY: alarm bounds child execution against deadlock.
             unsafe { libc::alarm(5) };
             let child_pid = current_pid();
-            let inherited = GUARDED_SHARDS[target_shard].owner_pid.load(Ordering::Acquire);
+            let inherited = GUARDED_SHARDS[target_shard]
+                .owner_pid
+                .load(Ordering::Acquire);
             if inherited != parent_pid || inherited == child_pid {
                 // SAFETY: immediate termination in forked child.
                 unsafe { libc::_exit(2) };
@@ -2295,7 +2307,11 @@ mod tests {
                 unsafe { libc::_exit(5) };
             }
             deallocate(ptr);
-            if GUARDED_SHARDS[target_shard].owner_pid.load(Ordering::Acquire) != 0 {
+            if GUARDED_SHARDS[target_shard]
+                .owner_pid
+                .load(Ordering::Acquire)
+                != 0
+            {
                 // SAFETY: immediate termination in forked child.
                 unsafe { libc::_exit(6) };
             }
