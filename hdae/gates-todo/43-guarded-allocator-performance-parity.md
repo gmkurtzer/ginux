@@ -151,11 +151,15 @@ contracts, or Ginux isolation.
     `ALLOCATOR_PARITY_HARNESS_SELFTEST: PASS (9/9 negative + 1 positive)`.
   - Allocator conformance, unit, and CI checks: `GINUX_ALLOCATOR_CONFORMANCE: PASS`,
     `GINUX_ALLOCATOR_ROCKY: PASS`, `cargo test --offline --locked -p ginux-allocator`
-    (9/9 passed on Rocky 10 KVM), GitHub Actions `check` workflow on `190498fa`
-    4/4 passed (`changes`, `static-and-unit` including `cargo fmt --check` and
-    Rust 1.100 `cargo clippy --all-targets -- -D warnings`, `launch-integration`,
-    `native-kill-at-stop`), `shellcheck -x -s sh` on new scripts (0 warnings),
-    and `git diff --check 748e672c..HEAD` (exit 0).
+    (10/10 passed on Rocky 10 KVM, including
+    `guarded_shard_lock_recovers_after_multithreaded_fork` verifying fast-path
+    `owner_pid` publication and bounded child recovery after multithreaded
+    `fork()`), `large-reclaim` 4t (`26.54M` ops/s) and
+    `calloc-realloc-aligned` 4t (`175.39M` ops/s) spot checks after the
+    unified `owner_pid: AtomicI32` + `CACHED_PID` fix, GitHub Actions `check`
+    workflow on `8707838a` 4/4 passed (`changes`, `static-and-unit`,
+    `launch-integration`, `native-kill-at-stop`), `shellcheck -x -s sh` on new
+    scripts (0 warnings), and `git diff --check 748e672c..HEAD` (exit 0).
   - Rejected or reverted alternatives during profiling:
     - Keeping a single global `LIVE_ALLOCATIONS` counter and 131 KiB table
       compaction capped 4-thread guarded throughput around 10-12M ops/s;
@@ -198,8 +202,10 @@ contracts, or Ginux isolation.
   self-tests); `b81b0262` (owner-exclusive slab cache, batched remote frees,
   and guarded mapping cache); `4789f4c1` (Rocky 10 KVM certification evidence
   and docs update); `190498fa` (Rust 1.100 `clippy::needless_range_loop`
-  cleanup in remote-free scans); this commit (refresh PR #474 delivery record,
-  CI pass evidence, and `190498fa` note)
+  cleanup in remote-free scans); `8707838a` (refresh PR #474 delivery record
+  and CI evidence); this commit (atomic `owner_pid` lock word on `GuardedShard`
+  fast path, `pthread_atfork`-refreshed `CACHED_PID`, and deterministic
+  multithreaded fork-recovery regression test)
 
 ## Review policy and outcome
 

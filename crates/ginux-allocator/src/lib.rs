@@ -313,34 +313,34 @@ impl GuardedShardInner {
 
 #[repr(align(64))]
 struct GuardedShard {
-    lock: AtomicBool,
+    // 0 = unlocked; non-zero = owning process ID published atomically on acquisition.
     owner_pid: AtomicI32,
     active_count: AtomicUsize,
     live_bytes: AtomicUsize,
-    _pad: [usize; 4],
+    _pad: [usize; 5],
     inner: UnsafeCell<GuardedShardInner>,
 }
 
-// SAFETY: every access to `inner` is serialized by `self.lock`.
+// SAFETY: every access to `inner` is serialized by `self.owner_pid`.
 unsafe impl Sync for GuardedShard {}
 
 impl GuardedShard {
     const fn new() -> Self {
         Self {
-            lock: AtomicBool::new(false),
             owner_pid: AtomicI32::new(0),
             active_count: AtomicUsize::new(0),
             live_bytes: AtomicUsize::new(0),
-            _pad: [0; 4],
+            _pad: [0; 5],
             inner: UnsafeCell::new(GuardedShardInner::new()),
         }
     }
 
     #[inline(always)]
     fn lock(&self) -> ShardGuard<'_> {
+        let pid = fast_pid();
         if self
-            .lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .owner_pid
+            .compare_exchange_weak(0, pid, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
             return ShardGuard { shard: self };
@@ -351,25 +351,32 @@ impl GuardedShard {
     #[cold]
     fn lock_slow(&self) -> ShardGuard<'_> {
         let mut spins = 0usize;
+        let mut pid = fast_pid();
         loop {
             if self
-                .lock
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .owner_pid
+                .compare_exchange_weak(0, pid, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                self.owner_pid.store(current_pid(), Ordering::Relaxed);
                 return ShardGuard { shard: self };
             }
             spins += 1;
             if spins >= LOCK_FORK_CHECK_SPINS {
-                let pid = current_pid();
+                // Query the live OS PID on contention so even a fork that
+                // bypassed libc::fork()/pthread_atfork recovers cleanly.
+                pid = current_pid();
+                CACHED_PID.store(pid, Ordering::Release);
                 let recorded = self.owner_pid.load(Ordering::Acquire);
                 if recorded != 0 && recorded != pid {
-                    // A child may inherit a lock held by a vanished sibling
-                    // thread. The PID transition makes that ownership
-                    // impossible, so reset the lock.
-                    self.owner_pid.store(pid, Ordering::Release);
-                    self.lock.store(false, Ordering::Release);
+                    // A child may inherit a lock held by a vanished parent
+                    // thread. Atomically claim ownership from that stale PID.
+                    if self
+                        .owner_pid
+                        .compare_exchange(recorded, pid, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        return ShardGuard { shard: self };
+                    }
                 }
                 spins = 0;
             }
@@ -385,11 +392,13 @@ struct ShardGuard<'a> {
 impl Drop for ShardGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.shard.lock.store(false, Ordering::Release);
+        self.shard.owner_pid.store(0, Ordering::Release);
     }
 }
 
 static GUARDED_SHARDS: [GuardedShard; ARENA_SHARDS] = [const { GuardedShard::new() }; ARENA_SHARDS];
+static CACHED_PID: AtomicI32 = AtomicI32::new(0);
+static ATFORK_REGISTERED: AtomicBool = AtomicBool::new(false);
 static INIT_LOCK: AtomicBool = AtomicBool::new(false);
 static INIT_PROCESS_ID: AtomicI32 = AtomicI32::new(0);
 static PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -409,6 +418,39 @@ impl Drop for InitGuard {
 fn current_pid() -> i32 {
     // SAFETY: getpid has no pointer arguments and cannot violate memory safety.
     unsafe { libc::getpid() }
+}
+
+extern "C" fn on_fork_child() {
+    // POSIX guarantees getpid() is async-signal-safe and the child is
+    // single-threaded while pthread_atfork child handlers execute.
+    CACHED_PID.store(current_pid(), Ordering::Release);
+}
+
+#[cold]
+fn init_cached_pid() -> i32 {
+    let pid = current_pid();
+    CACHED_PID.store(pid, Ordering::Release);
+    if ATFORK_REGISTERED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        // SAFETY: on_fork_child performs only an async-signal-safe getpid()
+        // and atomic store. Called before acquiring any GuardedShard lock so
+        // internal libc allocation for the handler node cannot deadlock.
+        unsafe {
+            libc::pthread_atfork(None, None, Some(on_fork_child));
+        }
+    }
+    pid
+}
+
+#[inline(always)]
+fn fast_pid() -> i32 {
+    let pid = CACHED_PID.load(Ordering::Acquire);
+    if pid != 0 {
+        return pid;
+    }
+    init_cached_pid()
 }
 
 fn lock_init() -> InitGuard {
@@ -2192,6 +2234,101 @@ mod tests {
         assert!(bytes[33..].iter().all(|byte| *byte == 0));
         deallocate(grown);
         assert!(mallocx_options(0x80).is_none());
+    }
+
+    #[test]
+    fn guarded_shard_lock_recovers_after_multithreaded_fork() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let _test_guard = TEST_ALLOCATOR_LOCK.lock().expect("allocator test lock");
+        let target_shard = thread_shard_for(current_thread_id());
+        let parent_pid = current_pid();
+        assert_eq!(GUARDED_SHARDS[target_shard].owner_pid.load(Ordering::Acquire), 0);
+
+        let locked = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let locked_holder = Arc::clone(&locked);
+        let release_holder = Arc::clone(&release);
+
+        let holder = std::thread::spawn(move || {
+            let _shard_guard = GUARDED_SHARDS[target_shard].lock();
+            locked_holder.store(true, Ordering::Release);
+            while !release_holder.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+
+        while !locked.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert_eq!(GUARDED_SHARDS[target_shard].owner_pid.load(Ordering::Acquire), parent_pid);
+
+        // SAFETY: child executes only allocator primitives and _exit().
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            // SAFETY: alarm bounds child execution against deadlock.
+            unsafe { libc::alarm(5) };
+            let child_pid = current_pid();
+            let inherited = GUARDED_SHARDS[target_shard].owner_pid.load(Ordering::Acquire);
+            if inherited != parent_pid || inherited == child_pid {
+                // SAFETY: immediate termination in forked child.
+                unsafe { libc::_exit(2) };
+            }
+            let ptr = allocate(65536, 4096, true);
+            if ptr.is_null() {
+                // SAFETY: immediate termination in forked child.
+                unsafe { libc::_exit(3) };
+            }
+            // SAFETY: ptr is live for 65536 bytes.
+            unsafe {
+                let slice = core::slice::from_raw_parts_mut(ptr.cast::<u8>(), 65536);
+                if slice[0] != 0 || slice[65535] != 0 {
+                    libc::_exit(4);
+                }
+                slice[0] = 0xa5;
+                slice[65535] = 0x5a;
+            }
+            if allocation_size(ptr) != Some(65536) {
+                // SAFETY: immediate termination in forked child.
+                unsafe { libc::_exit(5) };
+            }
+            deallocate(ptr);
+            if GUARDED_SHARDS[target_shard].owner_pid.load(Ordering::Acquire) != 0 {
+                // SAFETY: immediate termination in forked child.
+                unsafe { libc::_exit(6) };
+            }
+            // SAFETY: immediate termination in forked child.
+            unsafe { libc::_exit(0) };
+        }
+
+        release.store(true, Ordering::Release);
+        holder.join().expect("holder thread join");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: child is a valid child PID owned by this test.
+            let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+            if waited == child {
+                break;
+            }
+            assert_eq!(waited, 0, "waitpid failed");
+            if Instant::now() >= deadline {
+                // SAFETY: reap hung child before failing the test.
+                unsafe {
+                    libc::kill(child, libc::SIGKILL);
+                    libc::waitpid(child, &mut status, 0);
+                }
+                panic!("child deadlocked on inherited GuardedShard lock after fork");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child exited abnormally: raw status={status}"
+        );
     }
 
     fn nallocx_for_test(size: usize, lg_alignment: usize) -> usize {
